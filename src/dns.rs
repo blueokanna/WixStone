@@ -295,6 +295,8 @@ mod tests {
                     Err(e) => return Err(e.into()),
                 }
             };
+            // Windows inherits the listener's nonblocking mode. Wait for the DNS frame with bounded I/O.
+            stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(LIMIT))?;
             stream.set_write_timeout(Some(LIMIT))?;
             let mut length = [0; 2];
