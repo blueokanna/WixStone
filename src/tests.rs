@@ -14,7 +14,13 @@ const ZERO: Duration = Duration::ZERO;
 
 fn profile(version: Option<[u8; 2]>, wired: bool) -> Profile {
     let dir = tempfile::tempdir().unwrap();
-    Profile::load(Some(dir.path()), version, wired).unwrap()
+    Profile::load(
+        Some(dir.path()),
+        version,
+        wired,
+        crate::profile::Verification::Auto,
+    )
+    .unwrap()
 }
 
 fn encoder(profile: &Profile, mode: Mode) -> Encoder<'_> {
@@ -22,6 +28,7 @@ fn encoder(profile: &Profile, mode: Mode) -> Encoder<'_> {
         net: Network {
             mac: LOCAL,
             ip: [192, 0, 2, 10].into(),
+            ipv6: Default::default(),
             mask: [255, 255, 255, 0].into(),
             gateway: [192, 0, 2, 1].into(),
             dns: [192, 0, 2, 53].into(),
@@ -82,10 +89,10 @@ fn sent(actions: Vec<Effect>) -> Vec<u8> {
 
 #[test]
 fn reference_start_templates_and_md5_responses() {
-    // Reference digests of complete 1000-byte frames from the C template bytes.
+    // Independently assembled 1000-byte frames, including zeroed IPv6 fields in the extended layout.
     for (version, expected) in [
         (None, "dcef277217ecb8a4ebfb2275087bbe0b"),
-        (Some([4, 10]), "85c6152eb19e8ea0656de76eb576d6cf"),
+        (Some([4, 10]), "71a826586d687baadd255bfad2b7d2c7"),
     ] {
         let profile = profile(version, false);
         let wire = encoder(&profile, Mode::Standard);
@@ -119,10 +126,84 @@ fn service_selects_extended_template_and_preserves_mac() {
     ] {
         assert_eq!(&frame[offset + 107..offset + 113], &LOCAL);
         assert_eq!(
-            hex::encode(&frame[offset + 320..offset + 332]),
+            hex::encode(&frame[offset + 344..offset + 356]),
             "3922d3d0cfdf3178c9cfcdf8"
         );
     }
+}
+
+fn attribute(frame: &[u8], kind: u8) -> &[u8] {
+    let start = 18 + usize::from(u16::from_be_bytes([frame[16], frame[17]])) + 23;
+    let header = &frame[start..start + 47];
+    let length = usize::from(u16::from_be_bytes([header[45], header[46]]));
+    let mut attributes = &frame[start + 47..start + 47 + length];
+    assert!(frame[start + 47 + length..].iter().all(|b| *b == 0));
+    let mut result = None;
+    while !attributes.is_empty() {
+        let (item, next) = attributes.split_at(usize::from(attributes[1]));
+        assert_eq!(item[0], 0x1a);
+        assert_eq!(&item[2..6], &[0, 0, 0x13, 0x11]);
+        assert_eq!(item[7] + 6, item[1]);
+        if item[6] == kind {
+            assert!(result.replace(&item[8..]).is_none());
+        }
+        attributes = next;
+    }
+    result.expect("missing vendor attribute")
+}
+
+#[test]
+fn ipv6_selection_and_network_refresh_reach_the_wire() {
+    let p = profile(Some([4, 10]), false);
+    let mut net = encoder(&p, Mode::Standard).net;
+    for ip in ["::", "::1", "ff02::1", "::ffff:192.0.2.1"] {
+        net.ipv6.insert(ip.parse().unwrap());
+    }
+    assert_eq!(net.ipv6, Default::default());
+    let mut s = session(&p, Mode::Standard, Dhcp::Off);
+    assert_eq!(attribute(&sent(s.start(ZERO)), 0x38), [0; 16]);
+    for ip in [
+        "fd01::2",
+        "2001:db8::5",
+        "2001:db8::9",
+        "fe80::ff:fe00:1",
+        "fe80::12",
+    ] {
+        net.ipv6.insert(ip.parse().unwrap());
+    }
+    s.update_network(net);
+    for frame in [
+        sent(s.receive(&incoming(1, 5, &[1]), ZERO)),
+        sent(s.receive(&challenge(), ZERO)),
+        sent(s.start(secs(2))),
+    ] {
+        for (kind, ip) in [
+            (0x36, "fe80::ff:fe00:1"),
+            (0x38, "fe80::12"),
+            (0x4e, "2001:db8::5"),
+        ] {
+            assert_eq!(
+                attribute(&frame, kind),
+                ip.parse::<std::net::Ipv6Addr>().unwrap().octets()
+            );
+        }
+    }
+}
+
+#[test]
+fn v3_v4_uses_the_server_challenge_and_tracks_retransmissions() {
+    let p = Profile::load(None, None, false, crate::profile::Verification::V3V4).unwrap();
+    let mut s = session(&p, Mode::Standard, Dhcp::Off);
+    let zero = b"b464896d8135ee1da7dd2926bcbb65ae4eb77df681012a8e52ce8bf566125194ed197bcfda8f729f582a1d330d5f03ba48245a8325f1215ebbe4cf9c1ca25b0b";
+    assert_eq!(attribute(&sent(s.start(ZERO)), 0x4d), zero);
+    let id = sent(s.receive(&incoming(1, 5, b"\x01User name"), ZERO));
+    assert_eq!(attribute(&id, 0x4d), zero);
+    let reply = sent(s.receive(&challenge(), ZERO));
+    assert_eq!(attribute(&reply, 0x4d), b"017a6384bd68659a0ac3f9094e91a1fd2dfe7075fcb880dbf44e687575ec593690ba5f172fcb37a45a360845569acb341c3cdd8380158a4a32b28b059945f239");
+    assert_eq!(sent(s.receive(&challenge(), secs(1))), reply);
+    let mut changed = challenge();
+    changed[24..].fill(0);
+    assert_eq!(attribute(&sent(s.receive(&changed, secs(2))), 0x4d), zero);
 }
 
 #[test]

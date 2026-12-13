@@ -3,7 +3,7 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn program() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mentorust"))
+    Command::new(env!("CARGO_BIN_EXE_WixStone"))
 }
 
 fn success(output: Output) -> String {
@@ -19,7 +19,7 @@ fn success(output: Output) -> String {
 fn check_and_write_preserve_other_sections_and_legacy_passwords() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("client.conf");
-    let initial = "\u{feff}# title\r\n[mentorust]\r\n; keep this\r\nPassword= DURZTUFe\r\nNIC=eth0\r\n[Other]\r\nKey=untouched\r\n";
+    let initial = "\u{feff}# title\r\n[wixstone]\r\n; keep this\r\nPassword= DURZTUFe\r\nNIC=eth0\r\n[Other]\r\nKey=untouched\r\n";
     fs::write(&path, initial).unwrap();
     let mut check = program();
     check
@@ -61,7 +61,7 @@ fn writing_an_empty_utf8_config_creates_one_reloadable_section() {
     cmd.args(["--check", "-w", "-C"]).arg(&path).arg("-neth0");
     success(cmd.output().unwrap());
     let saved = fs::read_to_string(&path).unwrap();
-    assert_eq!(saved.matches("[Mentorust]").count(), 1);
+    assert_eq!(saved.matches("[WixStone]").count(), 1);
     assert!(saved.contains("Nic=eth0\n"));
     success(cmd.output().unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
@@ -103,16 +103,21 @@ fn invalid_input_never_changes_the_config_or_prints_credentials() {
         "Unknown=secret",
         "Timeout=0",
         "Timeout=4\ntimeout=2",
-        "Timeout=4\n[mEnToRuSt]\nTimeout=2",
+        "Timeout=4\n[wIxStOnE]\nTimeout=2",
         "StartMode=3",
         "DhcpMode=-1",
         "Mask=255.0.255.0",
         "IP=192.0.2.256",
+        "DNS6=192.0.2.1",
+        "DNS=ff02::1",
+        "PingHost=bad..name",
+        "Verification=v5",
+        "StartMode=2\nVerification=v3",
         "Password= secret!",
         "Service=1\nStartMode=2",
         "DhcpScript=echo secret",
     ] {
-        let text = format!("[Mentorust]\n{value}\n");
+        let text = format!("[WixStone]\n{value}\n");
         fs::write(&path, &text).unwrap();
         let output = program()
             .args(["--check", "-w", "-C"])
@@ -139,10 +144,85 @@ fn su_config_decodes_gbk_and_removes_terminal_controls() {
 }
 
 #[test]
+fn resolve_uses_system_or_literal_without_loading_a_profile_or_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dns.conf");
+    fs::write(
+        &path,
+        "[WixStone]\nPassword= secret!\nDataFile=absent.mpf\n",
+    )
+    .unwrap();
+    let run = |host| {
+        program()
+            .arg("-C")
+            .arg(&path)
+            .args(["--resolve", host])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(run("::1")).trim(), "AAAA\t::1");
+    assert_eq!(success(run("127.0.0.1")).trim(), "A\t127.0.0.1");
+    let local = success(run("localhost"));
+    assert!(
+        local
+            .lines()
+            .any(|s| matches!(s, "A\t127.0.0.1" | "AAAA\t::1"))
+    );
+    assert!(!run("invalid..example").status.success());
+}
+
+#[test]
+fn verification_modes_and_dns_override_survive_a_config_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auth.conf");
+    let run = |args: &[&str]| {
+        program()
+            .args(["--check", "-C"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for mode in ["v3", "v4"] {
+        let out = success(run(&[
+            "-w",
+            "--verification",
+            mode,
+            "--dns",
+            "192.0.2.53",
+            "--dns6",
+            "2001:db8::53",
+            "-o",
+            "dual.example.com",
+        ]));
+        assert!(out.contains("V3/V4 enabled"));
+        assert_eq!(success(run(&[])), out);
+        let config = fs::read_to_string(&path).unwrap();
+        assert!(config.contains("DNS6=2001:db8::53\n"));
+        assert!(config.contains("DNS=192.0.2.53\n"));
+    }
+    assert!(
+        !run(&["-Av2", "-f", dir.path().to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(success(run(&["-a2", "-Aauto", "-f", "absent.mpf"])).contains("CERNET"));
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn desktop_rejects_headless_operations_and_credential_persistence() {
+    for option in ["-w", "--check", "--list-interfaces", "-k"] {
+        let result = program().args(["--gui", option]).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}
+
+#[test]
 fn shipped_configuration_is_accepted_offline() {
     success(
         program()
-            .args(["--check", "-C", "src/mentorust.conf"])
+            .args(["--check", "-C", "src/WixStone.conf"])
             .output()
             .unwrap(),
     );

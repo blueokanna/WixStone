@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::{self, Dhcp, Document, Settings};
 use crate::platform::{self, Instance, Interface, Link};
-use crate::profile::{self, Profile};
+use crate::profile;
 use crate::protocol::{Encoder, Mac, Mode, Network};
 use crate::session::{Effect, Session};
 
@@ -28,7 +28,19 @@ pub fn run() -> Result<()> {
     }
     let mut doc = Document::load(&args)?;
     let mut settings = doc.settings(&mut args)?;
-    let profile = Profile::load(settings.data.as_deref(), settings.version, settings.wired)?;
+    if let Some(host) = args.get_one::<String>("resolve") {
+        for ip in settings.dns.resolve(host)? {
+            println!("{}\t{ip}", if ip.is_ipv4() { "A" } else { "AAAA" });
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "gui")]
+    if args.get_flag("gui") {
+        drop(doc);
+        drop(args);
+        return crate::gui::open(settings);
+    }
+    let profile = settings.profile()?;
     if args.get_flag("check") {
         if args.get_flag("write") {
             doc.save(&settings)?;
@@ -43,7 +55,7 @@ pub fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let mut interface = choose(&settings.nic)?;
+    let interface = choose(&settings.nic)?;
     settings.nic.clone_from(&interface.name);
     settings.credentials()?;
     if args.contains_id("stop") {
@@ -54,7 +66,21 @@ pub fn run() -> Result<()> {
     }
     drop(doc);
     drop(args);
+    connect(settings, interface, profile, &|_, _, line| {
+        eprintln!("{line}")
+    })
+}
+
+pub(crate) fn connect(
+    settings: Settings,
+    mut interface: Interface,
+    profile: profile::Profile,
+    report: &dyn Fn(bool, &Interface, &str),
+) -> Result<()> {
     let instance = Instance::acquire(settings.daemon)?;
+    if instance.stopping() {
+        return Ok(());
+    }
     if settings.dhcp == Dhcp::Before {
         helpers::renew(&settings, &mut interface, &instance)?;
         if instance.stopping() {
@@ -63,11 +89,16 @@ pub fn run() -> Result<()> {
     }
     let link = Link::open(&interface, !settings.gateway.is_unspecified())
         .with_context(|| format!("open interface {}", settings.nic))?;
-    eprintln!(
-        "Using {} ({}, {})",
-        settings.nic,
-        mac_text(interface.mac),
-        interface.ip
+    report(
+        false,
+        &interface,
+        &format!(
+            "Using {} ({}, {}, {})",
+            settings.nic,
+            mac_text(interface.mac),
+            interface.ip,
+            interface.ipv6.summary()
+        ),
     );
     let wire = Encoder {
         net: network(&settings, &interface),
@@ -79,6 +110,7 @@ pub fn run() -> Result<()> {
     };
     let session = Session::new(wire, settings.timing, settings.dhcp);
     let mut client = Client {
+        report,
         settings: &settings,
         interface,
         instance,
@@ -108,7 +140,8 @@ fn network(settings: &Settings, interface: &Interface) -> Network {
         ip,
         mask: settings.mask.filter(|_| !dhcp).unwrap_or(interface.mask),
         gateway: settings.gateway,
-        dns: settings.dns,
+        dns: settings.dns.v4.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+        ipv6: interface.ipv6,
         dhcp,
     }
 }
@@ -121,12 +154,13 @@ fn mac_text(mac: Mac) -> String {
 fn list(interfaces: &[Interface]) {
     for (i, interface) in interfaces.iter().enumerate() {
         println!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             i + 1,
             interface.name,
             mac_text(interface.mac),
             interface.ip,
-            if interface.up { "up" } else { "down" }
+            if interface.up { "up" } else { "down" },
+            interface.ipv6.summary()
         );
     }
 }
@@ -155,6 +189,7 @@ fn choose(name: &str) -> Result<Interface> {
 }
 
 struct Client<'a> {
+    report: &'a dyn Fn(bool, &Interface, &str),
     settings: &'a Settings,
     instance: Instance,
     interface: Interface,
@@ -169,12 +204,17 @@ impl Client<'_> {
         for effect in effects {
             match effect {
                 Effect::Send(frame) => self.link.send(&frame)?,
-                Effect::Status(text) => eprintln!("{text}"),
+                Effect::Status(text) => (self.report)(self.session.online(), &self.interface, text),
                 Effect::Message(text) => {
-                    eprintln!("Server: {text}");
+                    (self.report)(
+                        self.session.online(),
+                        &self.interface,
+                        &format!("Server: {text}"),
+                    );
                     self.helpers.notify(self.settings.notify, &text);
                 }
                 Effect::Renew => {
+                    (self.report)(false, &self.interface, "Renewing IPv4 lease");
                     helpers::renew(self.settings, &mut self.interface, &self.instance)?;
                     if self.instance.stopping() {
                         return Ok(());
@@ -197,16 +237,55 @@ impl Client<'_> {
         self.apply(initial)?;
         #[cfg(unix)]
         self.instance.ready()?;
+        let mut refresh = Instant::now();
+        let mut unavailable = false;
         while !self.instance.stopping() {
+            if refresh.elapsed() >= Duration::from_secs(10) {
+                refresh = Instant::now();
+                let before = self.interface.clone();
+                match self.interface.refresh() {
+                    Ok(()) if before != self.interface || unavailable => {
+                        unavailable = false;
+                        self.helpers.reset();
+                        self.session
+                            .update_network(network(self.settings, &self.interface));
+                        (self.report)(
+                            self.session.online(),
+                            &self.interface,
+                            &format!(
+                                "Interface {}: {}, {}",
+                                if self.interface.up { "up" } else { "down" },
+                                self.interface.ip,
+                                self.interface.ipv6.summary()
+                            ),
+                        );
+                    }
+                    Err(error) if !unavailable => {
+                        unavailable = true;
+                        self.helpers.reset();
+                        (self.report)(
+                            false,
+                            &self.interface,
+                            &format!("Interface refresh failed: {error}"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let timer = self.session.tick(self.start.elapsed());
             self.apply(timer)?;
             if self.helpers.poll(
-                self.session.online(),
+                self.session.online() && !unavailable && self.interface.up,
                 self.settings,
                 &self.interface,
                 &mut self.link,
+                &|text| (self.report)(true, &self.interface, text),
             )? {
-                eprintln!("Connectivity check failed, restarting authentication");
+                (self.report)(
+                    false,
+                    &self.interface,
+                    "Connectivity check failed, restarting authentication",
+                );
                 let restart = self.session.start(self.start.elapsed());
                 self.apply(restart)?;
             }
@@ -239,12 +318,13 @@ mod tests {
             index: 1,
             mac: [2; 6],
             ip: [192, 0, 2, 1].into(),
+            ipv6: Default::default(),
             mask: [255, 255, 255, 0].into(),
             up: true,
         };
         for mask in ["0.0.0.0", "255.255.255.255"] {
             let mut args = config::command().try_get_matches_from([
-                "mentorust".as_ref(),
+                "WixStone".as_ref(),
                 "-C".as_ref(),
                 file.path().as_os_str(),
                 "-m".as_ref(),

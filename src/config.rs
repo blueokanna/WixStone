@@ -12,12 +12,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use zeroize::Zeroizing;
 
+use crate::profile::{Profile, Verification};
 use crate::protocol::Mode;
 
 const PASSWORD_MASK: &[u8] =
     b"~!:?$*<(qw2e5o7i8x12c6m67s98w43d2l45we82q3iuu1z4xle23rt4oxclle34e54u6r8m";
 const CONFIG_LIMIT: u64 = 64 * 1024;
-const SECTION: &str = "[Mentorust]";
+const SECTION: &str = "[WixStone]";
 const FIELDS: &[(&str, char, &str, &str)] = &[
     ("Username", 'u', "username", "Account name"),
     (
@@ -40,12 +41,18 @@ const FIELDS: &[(&str, char, &str, &str)] = &[
         "gateway",
         "IPv4 gateway to advertise and monitor",
     ),
-    ("DNS", 's', "dns", "IPv4 resolver to advertise"),
+    (
+        "DNS",
+        's',
+        "dns",
+        "Resolver address (IPv4 is also advertised to Ruijie)",
+    ),
+    ("DNS6", '6', "dns6", "IPv6 resolver address"),
     (
         "PingHost",
         'o',
         "ping-host",
-        "Connectivity check target (0.0.0.0 disables)",
+        "Connectivity check hostname, IPv4 or IPv6 address (0.0.0.0 disables)",
     ),
     (
         "Timeout",
@@ -114,6 +121,12 @@ const FIELDS: &[(&str, char, &str, &str)] = &[
         "DHCP executable and arguments, without shell expansion",
     ),
     ("Service", 'S', "service", "0 default, 1 wired 1X"),
+    (
+        "Verification",
+        'A',
+        "verification",
+        "Ruijie verification: auto (default), v2, v3 or v4 (shared V3/V4 digest)",
+    ),
 ];
 
 pub fn command() -> Command {
@@ -179,13 +192,32 @@ pub fn command() -> Command {
                 .help("Read a single-line password file"),
         )
         .group(clap::ArgGroup::new("secret").args(["Password", "stdin", "passfile"]))
-        .group(clap::ArgGroup::new("operation").args(["check", "list", "decode", "stop"]))
+        .arg(
+            Arg::new("resolve")
+                .long("resolve")
+                .value_name("HOST")
+                .conflicts_with_all(["write", "secret"])
+                .help("Resolve a hostname to IPv4 and IPv6 without authenticating"),
+        )
+        .group(
+            clap::ArgGroup::new("operation").args(["check", "list", "decode", "stop", "resolve"]),
+        )
         .arg(
             Arg::new("usage")
                 .short('?')
                 .action(ArgAction::Help)
                 .hide(true),
         );
+    #[cfg(feature = "gui")]
+    {
+        cmd = cmd.arg(
+            Arg::new("gui")
+                .long("gui")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["operation", "write"])
+                .help("Open the desktop client without saving credentials"),
+        );
+    }
     for &(key, short, long, help) in FIELDS {
         cmd = cmd.arg(Arg::new(key).short(short).long(long).help(help));
     }
@@ -208,15 +240,17 @@ pub struct Timing {
     pub max_fail: u32,
 }
 
+#[derive(Clone)]
 pub struct Settings {
+    pub verification: Verification,
     pub username: String,
     pub password: Zeroizing<Vec<u8>>,
     pub nic: String,
     pub ip: Ipv4Addr,
     pub mask: Option<Ipv4Addr>,
     pub gateway: Ipv4Addr,
-    pub dns: Ipv4Addr,
-    pub ping: Ipv4Addr,
+    pub dns: crate::dns::Servers,
+    pub ping: Option<String>,
     pub timing: Timing,
     pub mode: Mode,
     pub dhcp: Dhcp,
@@ -306,11 +340,11 @@ impl Document {
                 std::env::var_os("APPDATA")
                     .map(PathBuf::from)
                     .context("APPDATA is not set, specify --config")?
-                    .join("mentorust.conf")
+                    .join("WixStone.conf")
             }
             #[cfg(unix)]
             {
-                PathBuf::from("/etc/mentorust.conf")
+                PathBuf::from("/etc/WixStone.conf")
             }
         };
         let mut text = Zeroizing::new(String::new());
@@ -394,7 +428,11 @@ impl Document {
     }
 
     pub fn settings(&mut self, args: &mut ArgMatches) -> Result<Settings> {
-        let password = self.password(args)?;
+        let password = if args.contains_id("resolve") {
+            Zeroizing::default()
+        } else {
+            self.password(args)?
+        };
         for &(key, ..) in FIELDS {
             if let Some(value) = args.remove_one::<String>(key) {
                 ensure!(value.trim() == value, "invalid {key}");
@@ -480,9 +518,15 @@ impl Document {
             _ => Dhcp::Before,
         };
         let wired = number("Service", 0, 0, 1)? == 1;
+        let verification = match self.value("Verification").to_ascii_lowercase().as_str() {
+            "" | "auto" => Verification::Auto,
+            "v2" => Verification::V2,
+            "v3" | "v4" => Verification::V3V4,
+            _ => bail!("Verification must be auto, v2, v3 or v4"),
+        };
         ensure!(
-            mode != Mode::Cernet || !wired,
-            "Service=1 requires Ruijie mode"
+            mode != Mode::Cernet || (!wired && verification == Verification::Auto),
+            "CERNET requires Service=0 and Verification=auto"
         );
         let mask = if self.value("Mask").is_empty() {
             None
@@ -500,6 +544,7 @@ impl Document {
         let daemon = number("DaemonMode", 0, 0, 3)? as u8;
         ensure!(cfg!(unix) || daemon == 0, "DaemonMode requires Unix");
         Ok(Settings {
+            verification,
             username,
             password,
             mode,
@@ -511,8 +556,11 @@ impl Document {
             nic: self.value("Nic").to_owned(),
             ip: ip("IP")?,
             gateway: ip("Gateway")?,
-            dns: ip("DNS")?,
-            ping: ip("PingHost")?,
+            dns: crate::dns::Servers::parse(self.value("DNS"), self.value("DNS6"))?,
+            ping: match self.value("PingHost") {
+                "" | "0.0.0.0" | "::" => None,
+                host => Some(crate::dns::hostname(host).context("invalid PingHost")?),
+            },
             timing: Timing {
                 timeout: seconds("Timeout", 8, 1)?,
                 echo: seconds("EchoInterval", 30, 0)?,
@@ -522,7 +570,7 @@ impl Document {
             daemon,
             notify: number("ShowNotify", 0, 0, 20)? as u8,
             data: match self.value("DataFile") {
-                "/etc/mentorust/" if cfg!(unix) => None,
+                "/etc/WixStone/" if cfg!(unix) => None,
                 "" => None,
                 v => Some(PathBuf::from(v)),
             },
@@ -647,6 +695,26 @@ pub fn prompt(label: &str) -> Result<String> {
 }
 
 impl Settings {
+    pub fn profile(&self) -> Result<Profile> {
+        if self.mode == Mode::Cernet {
+            return Profile::cernet();
+        }
+        Profile::load(
+            self.data.as_deref(),
+            self.version,
+            self.wired,
+            self.verification,
+        )
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn validate_login(&self) -> Result<()> {
+        ensure!(self.daemon == 0, "GUI requires foreground mode");
+        ensure!(!self.username.is_empty(), "Username is required");
+        validate_user(&self.username)?;
+        validate_password(&self.password)
+    }
+
     pub fn credentials(&mut self) -> Result<()> {
         if self.username.is_empty() {
             self.username = prompt("Username")?;

@@ -24,9 +24,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo test --locked --no-default-features --all-targets
       - run: cargo build --locked --release
       - name: Exercise AF_PACKET in an isolated network namespace
         if: runner.os == 'Linux'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
-        run: cargo test --locked --bin mentorust -- --ignored --exact platform::linux::tests::isolated_packet_sockets
+        run: cargo test --locked --bin WixStone -- --ignored --exact platform::linux::tests::isolated_packet_sockets

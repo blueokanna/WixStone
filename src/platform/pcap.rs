@@ -55,8 +55,7 @@ fn library() -> Result<Library> {
     let path = super::windows::system_dir()?
         .join("Npcap")
         .join("wpcap.dll");
-    // SAFETY: the absolute system path and search flags restrict Npcap and its
-    // dependencies to the driver installation and Windows system directories.
+    // SAFETY: restrict DLL lookup to the system driver directory and System32.
     let dll = unsafe {
         windows::Library::load_with_flags(
             path,
@@ -81,8 +80,7 @@ impl Link {
         let name = CString::new(interface.name.as_bytes())?;
         let lib = library()?;
         let mut error = [0 as c_char; 256];
-        // SAFETY: these signatures match pcap.h. Resolve all symbols before
-        // acquiring a handle. Link owns the library until after pcap_close.
+        // SAFETY: symbols follow the pcap ABI. Link owns the library, handle and function pointers together.
         unsafe {
             let open = *lib.get::<Open>(c"pcap_open_live")?;
             let close = *lib.get::<Close>(c"pcap_close")?;
@@ -137,7 +135,7 @@ impl Link {
     }
 
     fn last_error(&self) -> String {
-        // SAFETY: pcap_geterr returns a NUL-terminated string owned by the open handle.
+        // SAFETY: pcap_geterr returns a C string valid until the handle's next operation.
         unsafe {
             CStr::from_ptr((self.error)(self.handle.as_ptr()))
                 .to_string_lossy()
@@ -146,7 +144,7 @@ impl Link {
     }
 
     pub fn send(&mut self, frame: &[u8]) -> Result<()> {
-        // SAFETY: the buffer lives until this synchronous send returns.
+        // SAFETY: pcap_sendpacket reads exactly the borrowed slice during this call.
         let status = unsafe {
             (self.send)(
                 self.handle.as_ptr(),

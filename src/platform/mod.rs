@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use getifaddrs::{Address, AddressFamily, InterfaceFlags, Interfaces};
 
-use crate::protocol::Mac;
+use crate::protocol::{Ipv6Addresses, Mac};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -31,11 +31,18 @@ fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "gui")]
+pub fn set_interrupted(interrupted: bool) {
+    INTERRUPTED.store(interrupted, Ordering::Relaxed);
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub struct Interface {
     pub name: String,
     pub index: u32,
     pub mac: Mac,
     pub ip: Ipv4Addr,
+    pub ipv6: Ipv6Addresses,
     pub mask: Ipv4Addr,
     pub up: bool,
 }
@@ -62,6 +69,12 @@ pub fn interfaces() -> Result<Vec<Interface>> {
             Some(Address::V4(v4)) => (v4.address, v4.netmask.unwrap_or(Ipv4Addr::UNSPECIFIED)),
             _ => (Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED),
         };
+        let mut ipv6 = Ipv6Addresses::default();
+        for address in item.address.get_all(AddressFamily::V6).unwrap_or_default() {
+            if let Address::V6(v6) = address {
+                ipv6.insert(v6.address);
+            }
+        }
         #[cfg(windows)]
         let name = item.description;
         #[cfg(unix)]
@@ -78,6 +91,7 @@ pub fn interfaces() -> Result<Vec<Interface>> {
             index,
             mac,
             ip,
+            ipv6,
             mask,
             up: item.flags.contains(InterfaceFlags::RUNNING),
         });
@@ -90,7 +104,7 @@ impl Interface {
         *self = interfaces()?
             .into_iter()
             .find(|i| i.index == self.index && i.mac == self.mac)
-            .ok_or_else(|| anyhow::anyhow!("interface changed during DHCP"))?;
+            .ok_or_else(|| anyhow::anyhow!("selected interface disappeared or changed"))?;
         Ok(())
     }
 }

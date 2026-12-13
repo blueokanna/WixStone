@@ -1,7 +1,8 @@
-//! Ruijie payloads, optional Mentorust profiles and client verification data.
+//! Ruijie payloads, optional WixStone profiles and client verification data.
 #![forbid(unsafe_code)]
 
 mod pe;
+mod rj;
 
 use std::fs::File;
 use std::io::Read;
@@ -33,7 +34,15 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verification {
+    Auto,
+    V2,
+    V3V4,
+}
+
 pub struct Profile {
+    pub verification: Verification,
     start: Template,
     challenge: Template,
     code: Option<Vec<u8>>,
@@ -41,11 +50,28 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn load(path: Option<&Path>, version: Option<[u8; 2]>, wired: bool) -> Result<Self> {
-        let default_dir = if cfg!(windows) {
+    pub fn cernet() -> Result<Self> {
+        let template = || Template::parse(builtin(false), None, false);
+        Ok(Self {
+            verification: Verification::Auto,
+            start: template()?,
+            challenge: template()?,
+            code: None,
+            captured: false,
+        })
+    }
+
+    pub fn load(
+        path: Option<&Path>,
+        version: Option<[u8; 2]>,
+        wired: bool,
+        verification: Verification,
+    ) -> Result<Self> {
+        let modern = verification == Verification::V3V4;
+        let default_dir = if cfg!(windows) || modern {
             None
         } else {
-            Some(Path::new("/etc/mentorust"))
+            Some(Path::new("/etc/WixStone"))
         };
         let mut directory = default_dir;
         let mut mpf = None;
@@ -63,7 +89,7 @@ impl Profile {
                 }
             }
         }
-        if let Some(dir) = directory.filter(|_| executable.is_none()) {
+        if let Some(dir) = directory.filter(|_| !modern && executable.is_none()) {
             let exe = dir.join("8021x.exe");
             if exe.try_exists()? {
                 executable = Some(read_bounded(&exe, MAX_PROFILE)?);
@@ -75,28 +101,41 @@ impl Profile {
             .transpose()
             .context("invalid client PE")?;
         let version = version.or_else(|| client.as_ref().and_then(|p| p.version));
-        let mut code = client.map(|p| p.code.to_owned());
+        let mut code = client.filter(|_| !modern).map(|p| p.code.to_owned());
         let captured = mpf.is_some();
         let (start, challenge) = if let Some(data) = mpf {
             let capture = Capture::parse(&data).context("invalid MPF profile")?;
-            if code.is_none() {
+            if !modern && code.is_none() {
                 code = capture.code.map(<[u8]>::to_vec);
             }
             (capture.start.to_vec(), capture.challenge.to_vec())
         } else {
             // The short xrgsu template has no service attribute. Use the extended
             // layout when a service is requested, even without a client file.
-            let bytes = builtin(version.is_some() || wired || code.is_some());
+            let bytes = builtin(modern || version.is_some() || wired || code.is_some());
             (bytes.clone(), bytes)
         };
-        let start = Template::parse(start, version, wired).context("invalid Start template")?;
+        let mut start = Template::parse(start, version, wired).context("invalid Start template")?;
         let challenge =
             Template::parse(challenge, version, wired).context("invalid MD5 template")?;
+        ensure!(
+            verification != Verification::V2 || code.is_some(),
+            "V2 requires an 8021x.exe or MPF code section"
+        );
         ensure!(
             code.is_none() || challenge.check.is_some(),
             "missing V2 verification attribute"
         );
+        if modern {
+            let at = start.v34.context("missing Start V3/V4 attribute (0x4d)")?;
+            ensure!(
+                challenge.v34.is_some(),
+                "missing MD5 V3/V4 attribute (0x4d)"
+            );
+            start.data[at..at + 128].copy_from_slice(rj::digest(&[0; 16]).as_bytes());
+        }
         Ok(Self {
+            verification,
             start,
             challenge,
             code,
@@ -113,21 +152,19 @@ impl Profile {
             "xrgsu"
         };
         let version = &self.start.data[36..38];
-        let verification = if self.code.is_some() {
-            "enabled"
-        } else {
-            "disabled"
+        let verification = match self.verification {
+            Verification::V3V4 => "V3/V4 enabled",
+            _ if self.code.is_some() => "V2 enabled",
+            _ => "V2 disabled",
         };
-        format!(
-            "{source} {}.{:02}, V2 {verification}",
-            version[0], version[1]
-        )
+        format!("{source} {}.{:02}, {verification}", version[0], version[1])
     }
 
     pub fn append_payload(
         &self,
         frame: &mut Vec<u8>,
         mac: [u8; 6],
+        ipv6: crate::protocol::Ipv6Addresses,
         first_dhcp: bool,
         seed: Option<&[u8; 16]>,
     ) {
@@ -145,8 +182,18 @@ impl Profile {
         if let Some(i) = tpl.mac {
             bytes[i..i + 6].copy_from_slice(&mac);
         }
+        let addresses = [ipv6.link, ipv6.private_link, ipv6.unicast];
+        for (field, address) in tpl.ipv6.iter().zip(addresses) {
+            if let Some(i) = *field {
+                let value = address.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED);
+                bytes[i..i + 16].copy_from_slice(&value.octets());
+            }
+        }
         if let (Some(i), Some(code), Some(seed)) = (tpl.check, &self.code, seed) {
             bytes[i..i + 32].copy_from_slice(v2(code, seed).as_bytes());
+        }
+        if let (Verification::V3V4, Some(i), Some(seed)) = (self.verification, tpl.v34, seed) {
+            bytes[i..i + 128].copy_from_slice(rj::digest(seed).as_bytes());
         }
     }
 }
@@ -196,6 +243,8 @@ struct Template {
     dhcp: Option<usize>,
     mac: Option<usize>,
     check: Option<usize>,
+    v34: Option<usize>,
+    ipv6: [Option<usize>; 3],
 }
 
 impl Template {
@@ -212,6 +261,8 @@ impl Template {
             dhcp: None,
             mac: None,
             check: None,
+            v34: None,
+            ipv6: [None; 3],
         };
         let mut service = false;
         let mut pos = 47;
@@ -243,9 +294,31 @@ impl Template {
                 Ok(end - width)
             };
             match header[4] {
-                0x17 => result.check = Some(tail(32)?),
+                0x17 => {
+                    ensure!(result.check.is_none(), "duplicate V2 attribute");
+                    result.check = Some(tail(32)?);
+                }
+                0x4d => {
+                    ensure!(
+                        len == 130 && result.v34.is_none(),
+                        "invalid or duplicate V3/V4 attribute"
+                    );
+                    result.v34 = Some(base + 6);
+                }
                 0x18 => result.dhcp = Some(tail(1)?),
                 0x2d => result.mac = Some(tail(6)?),
+                0x36 | 0x38 | 0x4e => {
+                    let slot = match header[4] {
+                        0x36 => 0,
+                        0x38 => 1,
+                        _ => 2,
+                    };
+                    ensure!(
+                        len == 18 && result.ipv6[slot].is_none(),
+                        "invalid or duplicate IPv6 attribute at {pos}"
+                    );
+                    result.ipv6[slot] = Some(base + 6);
+                }
                 0x39 if wired => {
                     let value = &mut result.data[base + 6..end];
                     ensure!(value.len() >= WIRED.len(), "service field too small");
@@ -292,18 +365,14 @@ fn builtin(extended: bool) -> Vec<u8> {
         return bytes;
     }
     bytes[36..40].copy_from_slice(&[4, 10, 0, 2]);
-    bytes[45..47].copy_from_slice(&396u16.to_be_bytes());
     add(&mut bytes, 0x17, b"68DC123B7EB239F23A8C000388498639");
     add(&mut bytes, 0x18, &[0; 4]);
     add(&mut bytes, 0x2d, &[0; 6]);
     add(&mut bytes, 0x2f, &[]);
     add(&mut bytes, 0x35, &[1]);
     add(&mut bytes, 0x36, &[0; 16]);
-    add(
-        &mut bytes,
-        0x38,
-        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0x86, 0x13, 0x4c],
-    );
+    add(&mut bytes, 0x38, &[0; 16]);
+    add(&mut bytes, 0x4e, &[0; 16]);
     add(
         &mut bytes,
         0x4d,
@@ -316,6 +385,8 @@ fn builtin(extended: bool) -> Vec<u8> {
     add(&mut bytes, 0x54, &client);
     add(&mut bytes, 0x55, &[]);
     add(&mut bytes, 0x62, &[0]);
+    let length = (bytes.len() - 47) as u16;
+    bytes[45..47].copy_from_slice(&length.to_be_bytes());
     bytes.extend([0; 5]);
     bytes
 }
@@ -391,12 +462,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data.mpf");
         std::fs::write(&file, mpf(&(0..32).collect::<Vec<_>>())).unwrap();
-        let profile = Profile::load(Some(&file), None, false).unwrap();
+        let profile = Profile::load(Some(&file), None, false, Verification::V2).unwrap();
         let mut start = Vec::new();
-        profile.append_payload(&mut start, [2; 6], true, None);
+        profile.append_payload(&mut start, [2; 6], Default::default(), true, None);
         let seed = std::array::from_fn(|i| i as u8);
         let mut response = Vec::new();
-        profile.append_payload(&mut response, [4; 6], false, Some(&seed));
+        profile.append_payload(
+            &mut response,
+            [4; 6],
+            Default::default(),
+            false,
+            Some(&seed),
+        );
         assert_eq!((start[37], response[37]), (10, 11));
         assert_eq!((start[98], response[98]), (1, 0));
         assert_eq!(&response[107..113], &[4; 6]);
@@ -418,6 +495,26 @@ mod tests {
             template[i] = b;
             assert!(Template::parse(template, None, false).is_err());
         }
+    }
+
+    #[test]
+    fn explicit_verification_rejects_missing_or_malformed_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("invalid.mpf");
+        let mut data = mpf(&[]);
+        std::fs::write(&file, &data).unwrap();
+        assert!(Profile::load(Some(&file), None, false, Verification::V2).is_err());
+        let index = data
+            .windows(4)
+            .position(|v| v == [0x13, 0x11, 0x4d, 130])
+            .unwrap()
+            + 2;
+        data[index] = 0x70;
+        std::fs::write(&file, data).unwrap();
+        assert!(Profile::load(Some(&file), None, false, Verification::V3V4).is_err());
+        let mut template = builtin(true);
+        template[index - 16] = 0x36;
+        assert!(Template::parse(template, None, false).is_err());
     }
 
     #[test]

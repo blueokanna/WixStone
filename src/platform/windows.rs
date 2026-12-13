@@ -18,11 +18,11 @@ use windows_sys::core::w;
 
 use super::{INTERRUPTED, interrupted};
 
-const EVENT: *const u16 = w!("Local\\Mentorust.Stop");
+const EVENT: *const u16 = w!("Local\\WixStone.Stop");
 
 pub(crate) fn system_dir() -> Result<PathBuf> {
     let mut buffer = [0; 32768];
-    // SAFETY: the array provides the requested number of UTF-16 code units.
+    // SAFETY: buffer holds the specified count of writable UTF-16 units.
     let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     ensure!(
         n != 0 && n < buffer.len(),
@@ -34,7 +34,7 @@ pub(crate) fn system_dir() -> Result<PathBuf> {
 pub(super) fn device(index: u32) -> Result<String> {
     let mut luid = std::mem::MaybeUninit::uninit();
     let mut guid = std::mem::MaybeUninit::uninit();
-    // SAFETY: outputs are valid and read only after the corresponding API succeeds.
+    // SAFETY: each output is read only after its initialization succeeded.
     let id = unsafe {
         ensure!(
             ConvertInterfaceIndexToLuid(index, luid.as_mut_ptr()) == 0,
@@ -69,20 +69,19 @@ pub struct Instance(OwnedHandle);
 impl Instance {
     pub fn acquire(mode: u8) -> Result<Self> {
         ensure!(mode == 0, "DaemonMode requires Unix");
-        // SAFETY: the event name is a static UTF-16 string and the console callback
-        // has process lifetime. A successful handle is owned exactly once.
+        // SAFETY: the event name and handler have static lifetime. Adopt the returned handle once.
         unsafe {
             let event = CreateEventW(std::ptr::null(), 1, 0, EVENT);
             if event.is_null() {
                 return Err(io::Error::last_os_error().into());
             }
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
-            let guard = Self(OwnedHandle::from_raw_handle(event));
+            let handle = OwnedHandle::from_raw_handle(event);
             ensure!(!exists, "another client is running");
             if SetConsoleCtrlHandler(Some(on_console_event), 1) == 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            Ok(guard)
+            Ok(Self(handle))
         }
     }
 
@@ -92,11 +91,19 @@ impl Instance {
     }
 }
 
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: acquire registered this exact static callback once per live instance.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_console_event), 0);
+        }
+    }
+}
+
 pub fn stop() -> Result<()> {
     let start = Instant::now();
     loop {
-        // SAFETY: the constant name is NUL terminated. Release our handle before
-        // retrying so the kernel can delete the event on client shutdown.
+        // SAFETY: EVENT is NUL-terminated and the owned event stays open through SetEvent.
         unsafe {
             let event = OpenEventW(EVENT_MODIFY_STATE, 0, EVENT);
             if event.is_null() {

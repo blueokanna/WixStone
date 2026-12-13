@@ -1,4 +1,7 @@
 mod config;
+mod dns;
+#[cfg(feature = "gui")]
+mod gui;
 mod platform;
 mod profile;
 mod protocol;

@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::{INTERRUPTED, interrupted};
 
-const CONTROL: &str = "/var/run/mentorust.sock";
-const LOCK: &str = "/var/run/mentorust.pid";
+const CONTROL: &str = "/var/run/WixStone.sock";
+const LOCK: &str = "/var/run/WixStone.pid";
 
 pub fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no pointers and has no preconditions.
@@ -57,6 +57,7 @@ pub struct Instance {
     _lock: File,
     socket: UnixDatagram,
     startup: Option<UnixStream>,
+    signals: Vec<signal_hook_registry::SigId>,
 }
 
 impl Instance {
@@ -74,19 +75,22 @@ impl Instance {
         let startup = if mode != 0 { Some(detach(mode)?) } else { None };
         lock.set_len(0)?;
         writeln!(lock, "{}", std::process::id())?;
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-            // SAFETY: the handler performs only an atomic store to static storage.
-            unsafe {
-                signal_hook_registry::register(signal, || {
-                    INTERRUPTED.store(true, Ordering::Relaxed)
-                })?;
-            }
-        }
-        Ok(Self {
+        let mut instance = Self {
             _lock: lock,
             socket,
             startup,
-        })
+            signals: Vec::new(),
+        };
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            // SAFETY: the handler performs only an atomic store to static storage.
+            let id = unsafe {
+                signal_hook_registry::register(signal, || {
+                    INTERRUPTED.store(true, Ordering::Relaxed)
+                })?
+            };
+            instance.signals.push(id);
+        }
+        Ok(instance)
     }
 
     pub fn ready(&mut self) -> io::Result<()> {
@@ -107,6 +111,9 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        for id in self.signals.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
         let _ = fs::remove_file(CONTROL);
     }
 }
@@ -124,25 +131,22 @@ fn detach(mode: u8) -> Result<UnixStream> {
                 .append(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open("/var/log/mentorust.log")?,
+                .open("/var/log/WixStone.log")?,
         )
     } else {
         None
     };
-    // SAFETY: this is startup in the single-threaded CLI, before signal handlers,
-    // helper processes and packet capture. Both files remain open across fork.
+    // SAFETY: only the single-threaded CLI can detach. All redirected files remain live across fork.
     unsafe {
         match libc::fork() {
             -1 => return Err(io::Error::last_os_error().into()),
             0 => {}
             _ => {
-                // Report startup failures, including a failed DHCP helper or an
-                // unusable interface, before the foreground command returns.
                 drop(child);
                 let mut ack = [0];
                 let ok = parent.read_exact(&mut ack).is_ok() && ack == [1];
                 if !ok {
-                    eprintln!("mentorust: background startup failed");
+                    eprintln!("WixStone: background startup failed");
                 }
                 libc::_exit(i32::from(!ok));
             }

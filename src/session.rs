@@ -133,6 +133,10 @@ impl<'a> Session<'a> {
         actions
     }
 
+    pub fn update_network(&mut self, network: Network) {
+        self.wire.net = network;
+    }
+
     pub fn renewed(&mut self, network: Network, now: Duration) -> Vec<Effect> {
         self.wire.net = network;
         self.wire.first_dhcp = false;
@@ -154,9 +158,15 @@ impl<'a> Session<'a> {
         let mut actions = vec![];
         match event {
             Request::Identity(id, prompt) => {
+                if self.online() {
+                    actions.push(Effect::Status("Reauthenticating"));
+                }
                 self.peer = Some(src);
                 let previous_mode = self.wire.mode;
-                if self.initial_mode == Mode::Standard && prompt.starts_with(b"User name") {
+                if self.initial_mode == Mode::Standard
+                    && self.wire.profile.verification == crate::profile::Verification::Auto
+                    && prompt.starts_with(b"User name")
+                {
                     self.wire.mode = Mode::Cernet;
                 }
                 if self.phase == Phase::Identity(id) && self.wire.mode == previous_mode {
@@ -172,8 +182,6 @@ impl<'a> Session<'a> {
             Request::Challenge(id, seed)
                 if matches!(self.phase, Phase::Identity(_) | Phase::Challenge(..)) =>
             {
-                // Reuse the V2 digest only for an exact retransmission. A new
-                // challenge can reuse the same one-byte EAP identifier.
                 if self.phase == Phase::Challenge(id, *seed) {
                     return self.retry(now);
                 }

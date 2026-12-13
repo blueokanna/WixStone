@@ -1,7 +1,7 @@
 //! Ethernet, EAPOL and the two vendor dialects. No I/O or timers.
 #![forbid(unsafe_code)]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use md5::{Digest, Md5};
 
@@ -24,8 +24,49 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct Ipv6Addresses {
+    pub link: Option<Ipv6Addr>,
+    pub private_link: Option<Ipv6Addr>,
+    pub unicast: Option<Ipv6Addr>,
+}
+
+impl Ipv6Addresses {
+    pub fn insert(&mut self, ip: Ipv6Addr) {
+        let bytes = ip.octets();
+        let slot = if ip.is_unicast_link_local() {
+            if bytes[11..13] == [0xff, 0xfe] {
+                &mut self.link
+            } else {
+                &mut self.private_link
+            }
+        } else if bytes[0] & 0xe0 == 0x20 || ip.is_unique_local() {
+            &mut self.unicast
+        } else {
+            return;
+        };
+        // Keep a stable choice across interface enumeration order, preferring
+        // global unicast (2000::/3) over unique local (fc00::/7).
+        *slot = Some(slot.map_or(ip, |current| current.min(ip)));
+    }
+
+    pub fn summary(self) -> String {
+        let values: Vec<_> = [self.unicast, self.link, self.private_link]
+            .into_iter()
+            .flatten()
+            .map(|a| a.to_string())
+            .collect();
+        if values.is_empty() {
+            "::".into()
+        } else {
+            values.join(", ")
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Network {
+    pub ipv6: Ipv6Addresses,
     pub mac: Mac,
     pub ip: Ipv4Addr,
     pub mask: Ipv4Addr,
@@ -138,7 +179,6 @@ fn header(net: Network) -> [u8; 23] {
     {
         field.copy_from_slice(&addr.octets());
     }
-    // CRC-16/XMODEM over the unencoded network parameters.
     let mut crc = 0u16;
     for &byte in &h[..21] {
         crc ^= u16::from(byte) << 8;
@@ -181,9 +221,7 @@ impl Encoder<'_> {
     fn append_vendor(&self, frame: &mut Vec<u8>, seed: Option<&[u8; 16]>) {
         frame.extend(header(self.net));
         self.profile
-            .append_payload(frame, self.net.mac, self.first_dhcp, seed);
-        // The largest MPF template and a 64-byte user can exceed the legacy
-        // 1000-byte pad. Preserve the complete payload in that case.
+            .append_payload(frame, self.net.mac, self.net.ipv6, self.first_dhcp, seed);
         frame.resize(frame.len().max(1000), 0);
     }
 

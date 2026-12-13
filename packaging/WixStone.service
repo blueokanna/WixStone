@@ -1,11 +1,11 @@
 [Unit]
-Description=Mentorust wired 802.1X supplicant
+Description=WixStone wired 802.1X supplicant
 After=network.target
-ConditionPathExists=/etc/mentorust.conf
+ConditionPathExists=/etc/WixStone.conf
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/mentorust --config /etc/mentorust.conf -b0 -d0
+ExecStart=/usr/local/bin/WixStone --config /etc/WixStone.conf -b0 -d0
 Restart=on-abnormal
 RestartSec=15s
 TimeoutStopSec=10s
