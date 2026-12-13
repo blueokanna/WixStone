@@ -8,13 +8,18 @@ WixStone \- wired 802.1X supplicant for Ruijie and CERNET
 WixStone handles EAP-MD5 authentication, client verification, heartbeats,
 reauthentication and logoff on an Ethernet interface.
 With the gui feature and no arguments, Windows and graphical Linux sessions
-open the sign-in window. Linux checks DISPLAY and WAYLAND_DISPLAY.
+open the WixStone direct account and password form, even when Npcap is missing.
+Windows profile authentication requires an explicit selection.
+The upper-right appearance menu and Settings offer Light (default), Dark and AMOLED.
+Only the theme name is saved in a separate preference file.
+Linux checks DISPLAY and WAYLAND_DISPLAY.
 Other invocations use the terminal unless \-\-gui is given.
 The terminal client prompts for missing credentials when a terminal is available.
-On Windows, live sessions require Npcap. Select Enable Npcap in the GUI to
+On Windows, direct Ruijie and CERNET sessions require Npcap. Select Enable Npcap in the GUI to
 run the official setup wizard. For offline setup, place npcap-1.90.exe beside
 WixStone.exe before opening the window. The GUI checks the installer digest
 and Windows signature, then refreshes the adapters after installation.
+Setup can be cancelled before Windows takes over. Click Connect to sign in after setup.
 The command-line client never installs or starts the driver.
 .SH OPTIONS
 .TP
@@ -32,9 +37,18 @@ Open the desktop client in foreground mode. Requires the gui feature and a graph
 The desktop client does not save credentials. It cannot be combined with
 \-\-cli, \-w or a command such as \-\-check.
 .TP
+.BI \-\-system-lan " \-n interface"
+On Windows, submit a reconnect request to Wired AutoConfig for one physical Ethernet
+adapter with an existing 802.1X profile. This operation uses Windows credentials,
+requires no Npcap and skips WixStone configuration. The GUI build can request approval
+to start dot3svc. Headless builds require the service to be running.
+Verify the authentication result in Windows after the command exits.
+.TP
 .BI \-\-resolve " host"
 Print A and AAAA addresses without opening a capture device. An IP literal is returned directly.
-The lookup deadline is eight seconds.
+The lookup deadline is eight seconds. With explicit DNS servers, pass \-n to bind UDP and TCP
+to the selected interface and source address. Loopback servers stay local.
+System DNS follows operating system policy.
 .TP
 .B \-\-check
 Check configuration and profile data without opening a live session.
@@ -79,7 +93,7 @@ Select the default service (0) or Ruijie wired 1X (1).
 .BI \-d " mode"
 Use system addressing (0), renew and reauthenticate (1), renew after login (2)
 or renew before login (3). Renewal applies to IPv4. The operating system manages
-IPv6 addresses. The client refreshes interface addresses every ten seconds.
+IPv6 addresses. Direct mode refreshes interface addresses every five seconds.
 .TP
 .BI \-c " command"
 Run a DHCP executable with arguments. The token {interface} expands to the
@@ -96,8 +110,10 @@ An IPv4 DNS address is also advertised to Ruijie. System DNS settings remain unc
 .TP
 .BI \-o " host"
 Check a hostname, IPv4 or IPv6 address with ping once a minute. Disabled by default.
-On failure, try the other available address family before restarting authentication.
-A DNS error defers the check to the next interval.
+Use the selected interface or its source address. On failure, try the other available
+address family. DNS and probe failures are logged and retried at the next interval.
+The authenticated session remains active. After link loss, direct mode waits for the
+same interface index and MAC address before reopening the device and authenticating.
 .TP
 .BI \-t " seconds" " \-e " seconds " \-r " seconds
 Set the handshake timeout, heartbeat interval and reconnect delay.

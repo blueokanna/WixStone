@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::Networking::WinHttp::*;
 use windows_sys::core::w;
 
-use super::{INSTALLER, SIZE};
+use super::{INSTALLER, Progress, SIZE, Stage};
 
 struct Handle(*mut c_void);
 
@@ -34,10 +34,11 @@ fn check(ok: i32) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn fetch() -> Result<Vec<u8>> {
+pub(super) fn fetch(progress: &Progress) -> Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(45);
     for attempt in 1..=3 {
-        let result = request(deadline);
+        progress.advance(Stage::Downloading(0))?;
+        let result = request(deadline, progress);
         let transient = result
             .as_ref()
             .err()
@@ -60,7 +61,7 @@ pub(super) fn fetch() -> Result<Vec<u8>> {
     unreachable!()
 }
 
-fn request(deadline: Instant) -> Result<Vec<u8>> {
+fn request(deadline: Instant, progress: &Progress) -> Result<Vec<u8>> {
     let path: Vec<_> = format!("/dist/{INSTALLER}")
         .encode_utf16()
         .chain([0])
@@ -115,6 +116,7 @@ fn request(deadline: Instant) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(SIZE);
         let mut chunk = [0u8; 16384];
         loop {
+            progress.advance(Stage::Downloading((bytes.len() * 100 / SIZE) as u8))?;
             ensure!(Instant::now() < deadline, "Npcap download timed out");
             let mut read = 0;
             check(WinHttpReadData(

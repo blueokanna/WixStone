@@ -14,6 +14,7 @@ use crate::dns::Servers;
 use crate::platform::{self, Interface};
 use crate::runtime;
 
+mod appearance;
 #[cfg(windows)]
 mod driver;
 mod style;
@@ -45,8 +46,10 @@ pub fn open(settings: Settings) -> Result<()> {
         "WixStone",
         options,
         Box::new(move |cc| {
-            let chinese = style::configure(&cc.egui_ctx);
-            Ok(Box::new(Desktop::new(settings, chinese)))
+            let chinese = style::load_fonts(&cc.egui_ctx);
+            let appearance = appearance::Appearance::load();
+            appearance.theme.apply(&cc.egui_ctx);
+            Ok(Box::new(Desktop::new(settings, chinese, appearance)))
         }),
     )
     .map_err(|e| anyhow!("desktop initialization failed: {e}"))
@@ -66,7 +69,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(settings: Settings, mut nic: Interface) -> Result<Self> {
+    fn start(settings: Settings, nic: Interface) -> Result<Self> {
         let activity = Arc::new(Mutex::new(Activity::default()));
         let output = activity.clone();
         platform::set_interrupted(false);
@@ -85,11 +88,6 @@ impl Worker {
                     .push_back(format!("{:02}:{:02}   {text}", t / 60, t % 60));
             };
             let profile = settings.profile()?;
-            nic.refresh()?;
-            ensure!(
-                nic.name == settings.nic,
-                "Adapter renamed, refresh the list"
-            );
             runtime::connect(settings, nic, profile, &report)
         })?;
         Ok(Self {
@@ -107,12 +105,16 @@ impl Worker {
 
 struct Desktop {
     chinese: bool,
+    appearance: appearance::Appearance,
     page: Page,
     online: bool,
     #[cfg(windows)]
     driver: Driver,
+    #[cfg(windows)]
+    system: driver::SystemLan,
     settings: Settings,
     adapters: Vec<Interface>,
+    last_scan: Instant,
     password: Zeroizing<String>,
     data: String,
     dns: [String; 2],
@@ -125,13 +127,16 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(settings: Settings, chinese: bool) -> Self {
+    fn new(settings: Settings, chinese: bool, appearance: appearance::Appearance) -> Self {
         let mut app = Self {
             chinese,
+            appearance,
             page: Page::Connect,
             online: false,
             #[cfg(windows)]
             driver: Driver::Ready,
+            #[cfg(windows)]
+            system: driver::SystemLan::default(),
             data: settings
                 .data
                 .as_ref()
@@ -143,6 +148,7 @@ impl Desktop {
             ],
             settings,
             adapters: Vec::new(),
+            last_scan: Instant::now(),
             password: Zeroizing::new(String::with_capacity(64)),
             host: String::new(),
             worker: None,
@@ -160,18 +166,10 @@ impl Desktop {
         if !matches!(self.driver, Driver::Working(_) | Driver::Restart) {
             self.driver = Driver::detect();
         }
+        self.last_scan = Instant::now();
         match platform::interfaces() {
             Ok(list) => {
-                if self.settings.nic.is_empty()
-                    && let Some(nic) = list
-                        .iter()
-                        .find(|i| i.up && i.is_wired())
-                        .or_else(|| list.iter().find(|i| i.up))
-                        .or_else(|| list.first())
-                {
-                    self.settings.nic.clone_from(&nic.name);
-                }
-                self.adapters = list;
+                self.update_adapters(list);
                 self.error.clear();
             }
             Err(e) => {
@@ -181,11 +179,65 @@ impl Desktop {
         }
     }
 
+    fn update_adapters(&mut self, list: Vec<Interface>) {
+        if let Some(previous) = self.adapter() {
+            if let Some(current) = list
+                .iter()
+                .find(|nic| nic.index == previous.index && nic.mac == previous.mac)
+            {
+                self.settings.nic.clone_from(&current.name);
+            } else {
+                #[cfg(windows)]
+                {
+                    self.system.submitted = false;
+                }
+                self.answer.clear();
+            }
+        } else if self.settings.nic.is_empty()
+            && let Some(nic) = platform::preferred_adapter(&list)
+        {
+            self.settings.nic.clone_from(&nic.name);
+        }
+        self.adapters = list;
+    }
+
+    fn poll_adapters(&mut self, ctx: &egui::Context) {
+        if self.worker.is_some() || !matches!(self.page, Page::Connect | Page::Network) {
+            return;
+        }
+        #[cfg(windows)]
+        if self.system.task.is_some() || matches!(self.driver, Driver::Working(_)) {
+            return;
+        }
+        let interval = Duration::from_secs(3);
+        if self.last_scan.elapsed() >= interval {
+            self.last_scan = Instant::now();
+            #[cfg(windows)]
+            if !self.system.selected
+                && matches!(self.driver, Driver::Needs(_) | Driver::Unavailable(_))
+            {
+                self.driver = Driver::detect();
+            }
+            if let Ok(list) = platform::interfaces() {
+                self.update_adapters(list);
+            }
+        }
+        ctx.request_repaint_after(interval.saturating_sub(self.last_scan.elapsed()));
+    }
+
     fn adapter(&self) -> Option<&Interface> {
         self.adapters.iter().find(|i| i.name == self.settings.nic)
     }
 
     fn connect(&mut self) -> Result<()> {
+        ensure!(self.worker.is_none(), "Authentication already in progress");
+        #[cfg(windows)]
+        ensure!(
+            !self.system.selected
+                && self.system.task.is_none()
+                && matches!(self.driver, Driver::Ready),
+            "WixStone direct requires a ready Npcap driver"
+        );
         let nic = self
             .adapter()
             .context("Select an available Ethernet adapter")?;
@@ -211,21 +263,57 @@ impl Desktop {
     fn resolve(&mut self) -> Result<()> {
         let dns = Servers::parse(self.dns[0].trim(), self.dns[1].trim())?;
         let host = crate::dns::hostname(self.host.trim())?;
+        let mut nic = self.adapter().cloned();
+        let selected = !self.settings.nic.is_empty();
+        let chinese = self.chinese;
         self.answer.clear();
         self.query = Some(Builder::new().name("dns-lookup".into()).spawn(move || {
-            let addresses = dns.resolve(&host)?;
-            Ok(addresses
-                .iter()
-                .map(|ip| format!("{}    {ip}", if ip.is_ipv4() { "A" } else { "AAAA" }))
-                .collect::<Vec<_>>()
-                .join("\n"))
+            if selected
+                && (dns.v4.is_some() || dns.v6.is_some())
+                && host.parse::<std::net::IpAddr>().is_err()
+            {
+                nic.as_mut()
+                    .context("Selected adapter unavailable")?
+                    .refresh()?;
+            }
+            let addresses = dns.resolve_on(&host, nic.as_ref())?;
+            let mut lines = Vec::new();
+            let mut checked = [false; 2];
+            for ip in addresses {
+                let family = if ip.is_ipv4() { "A" } else { "AAAA" };
+                lines.push(format!("{family}    {ip}"));
+                let seen = &mut checked[usize::from(ip.is_ipv6())];
+                if !*seen && !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
+                    *seen = true;
+                    let label = if chinese {
+                        "系统源地址"
+                    } else {
+                        "System source"
+                    };
+                    let route = platform::route_source(ip)
+                        .map(|source| source.to_string())
+                        .unwrap_or_else(|_| {
+                            if chinese {
+                                "不可用".into()
+                            } else {
+                                "unavailable".into()
+                            }
+                        });
+                    lines.push(format!("{label}    {route}"));
+                }
+            }
+            Ok(lines.join("\n"))
         })?);
         Ok(())
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
-        self.poll_driver(ctx);
+        {
+            self.poll_driver(ctx);
+            self.poll_system(ctx);
+        }
+        self.poll_adapters(ctx);
         let finished = self.worker.as_ref().is_some_and(|w| w.task.is_finished());
         if let Some(worker) = &self.worker {
             let mut activity = worker.activity.lock().unwrap_or_else(|e| e.into_inner());
@@ -277,6 +365,11 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Driver::Working(setup) = std::mem::replace(&mut self.driver, Driver::Ready) {
+            setup.progress.cancel();
+            let _ = setup.task.join();
+        }
         if let Some(mut w) = self.worker.take() {
             w.stop();
             let _ = w.task.join();
@@ -297,7 +390,155 @@ mod tests {
             config.path().as_os_str(),
         ])?;
         let settings = Document::load(&args)?.settings(&mut args)?;
-        Ok(Desktop::new(settings, false))
+        Ok(Desktop::new(settings, false, Default::default()))
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        app: &mut Desktop,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(380.0, 420.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| app.draw(ui));
+        frame.textures_delta.clear();
+        frame
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_sign_in_opens_with_or_without_an_account_and_without_npcap() -> Result<()> {
+        use crate::platform::npcap::{Action, Source};
+        for account in ["", "campus-account"] {
+            let config = tempfile::NamedTempFile::new()?;
+            std::fs::write(config.path(), format!("[WixStone]\nUsername={account}\n"))?;
+            let mut app = desktop(&config)?;
+            assert!(!app.system.selected);
+            app.driver = Driver::Needs(Action::Install(Source::Official));
+            let ctx = egui::Context::default();
+            app.appearance.theme.apply(&ctx);
+            let frame = render(&ctx, &mut app, vec![]);
+            let painted = format!("{:?}", frame.shapes);
+            assert!(painted.contains("Enable Npcap") && painted.contains("Enter password"));
+            assert!(painted.contains(if account.is_empty() {
+                "Campus account"
+            } else {
+                account
+            }));
+            assert!(app.worker.is_none() && app.system.task.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn theme_controls_preserve_login_state_and_only_persist_the_theme() -> Result<()> {
+        use appearance::{Appearance, Theme};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("theme");
+        let config = tempfile::NamedTempFile::new_in(dir.path())?;
+        let mut app = desktop(&config)?;
+        let ctx = egui::Context::default();
+        app.appearance = Appearance::from_path(Some(path.clone()));
+        app.appearance.theme.apply(&ctx);
+        app.password.push_str("private-test-value");
+        app.settings.username = "campus-account".into();
+        app.last.push_back("session-event".into());
+        let adapter = app.settings.nic.clone();
+        for (theme, key) in [
+            (Theme::Dark, "dark"),
+            (Theme::Amoled, "amoled"),
+            (Theme::Light, "light"),
+        ] {
+            app.page = Page::Settings;
+            let frame = render(&ctx, &mut app, vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == theme.label(false) => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .context("appearance choice missing")?;
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            render(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+            );
+            assert_eq!(app.appearance.theme, theme);
+            assert_eq!(std::fs::read_to_string(&path)?.trim(), key);
+            assert_eq!(Appearance::from_path(Some(path.clone())).theme, theme);
+            let style = ctx.global_style();
+            assert_eq!(style.visuals.dark_mode, theme != Theme::Light);
+            assert_eq!(
+                style.visuals.panel_fill == egui::Color32::BLACK,
+                theme == Theme::Amoled
+            );
+            for page in [Page::Connect, Page::Network, Page::Settings, Page::Activity] {
+                app.page = page;
+                let frame = render(&ctx, &mut app, vec![]);
+                let painted = format!("{:?}", frame.shapes);
+                assert!(!painted.contains("private-test-value"));
+                if page == Page::Connect {
+                    assert!(painted.contains("campus-account"));
+                }
+                if page == Page::Activity {
+                    assert!(painted.contains("session-event"));
+                }
+            }
+            assert_eq!(app.password.as_str(), "private-test-value");
+            assert_eq!(app.settings.nic, adapter);
+            assert!(app.worker.is_none());
+        }
+        assert_eq!(config.as_file().metadata()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_scan_tracks_the_selected_cable_without_switching_to_wifi() -> Result<()> {
+        let config = tempfile::NamedTempFile::new()?;
+        let mut app = desktop(&config)?;
+        let mut cable = Interface {
+            name: "wired".into(),
+            index: 5,
+            mac: [2; 6],
+            ip: [0; 4].into(),
+            mask: [0; 4].into(),
+            ipv6: Default::default(),
+            up: false,
+        };
+        let wifi = Interface {
+            name: "wifi".into(),
+            index: 6,
+            mac: [4; 6],
+            up: true,
+            ..cable.clone()
+        };
+        app.settings.nic.clone_from(&cable.name);
+        app.adapters = vec![cable.clone()];
+        app.error = "login failed".into();
+        cable.name = "renamed".into();
+        cable.up = true;
+        app.update_adapters(vec![wifi.clone(), cable]);
+        assert_eq!(app.settings.nic, "renamed");
+        assert!(app.adapter().is_some_and(|nic| nic.up));
+        app.update_adapters(vec![wifi]);
+        assert!(app.adapter().is_none());
+        assert_eq!(app.error, "login failed");
+        Ok(())
     }
 
     #[test]
@@ -305,30 +546,50 @@ mod tests {
         let config = tempfile::NamedTempFile::new()?;
         let mut app = desktop(&config)?;
         let ctx = egui::Context::default();
-        let render = |app: &mut Desktop, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(380.0, 580.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| app.draw(ui)).textures_delta.clear();
-        };
-        render(&mut app, vec![]);
+        render(&ctx, &mut app, vec![]);
         app.settings.password.extend_from_slice(b"loaded");
         let password = egui::Id::unique("password");
         ctx.memory_mut(|m| m.request_focus(password));
-        render(&mut app, vec![egui::Event::Paste("replacement".into())]);
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Paste("replacement".into())],
+        );
         assert!(app.settings.password.is_empty());
         assert_eq!(app.password.as_str(), "replacement");
         let state = egui::TextEdit::load_state(&ctx, password).unwrap();
         assert!(!state.undoer().has_undo(&Default::default()));
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique("account")));
-        render(&mut app, vec![egui::Event::Text("other".into())]);
+        render(&ctx, &mut app, vec![egui::Event::Text("other".into())]);
         assert_eq!(app.settings.username, "other");
         assert!(app.password.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dispatch_never_claims_an_authenticated_session() -> Result<()> {
+        let config = tempfile::NamedTempFile::new()?;
+        let mut app = desktop(&config)?;
+        let ctx = egui::Context::default();
+        app.system.selected = true;
+        app.settings.password.extend_from_slice(b"saved-secret");
+        let task = std::thread::spawn(|| Ok(()));
+        let id = task.thread().id();
+        app.system.task = Some(task);
+        app.request_system();
+        assert_eq!(app.system.task.as_ref().unwrap().thread().id(), id);
+        let start = Instant::now();
+        while app.system.task.is_some() {
+            app.poll(&ctx);
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "Windows worker stalled"
+            );
+            std::thread::yield_now();
+        }
+        assert!(app.system.submitted && !app.online && app.worker.is_none());
+        assert!(app.last.iter().all(|line| !line.contains("saved-secret")));
         Ok(())
     }
 
@@ -342,14 +603,19 @@ mod tests {
         app.settings.username = "account".into();
         app.password.push_str("private");
         let ctx = egui::Context::default();
-        for outcome in [Outcome::Cancelled, Outcome::Restart] {
+        for outcome in [Outcome::Ready, Outcome::Cancelled, Outcome::Restart] {
             let restart = outcome == Outcome::Restart;
             let task = std::thread::spawn(move || Ok(outcome));
             let id = task.thread().id();
-            app.driver = Driver::Working(task);
+            app.driver = Driver::Working(driver::Setup {
+                task,
+                progress: Default::default(),
+                close_when_finished: false,
+            });
             app.enable_driver();
             app.refresh();
-            assert!(matches!(&app.driver, Driver::Working(t) if t.thread().id() == id));
+            assert!(app.connect().is_err());
+            assert!(matches!(&app.driver, Driver::Working(t) if t.task.thread().id() == id));
             let start = Instant::now();
             while matches!(app.driver, Driver::Working(_)) {
                 app.poll(&ctx);
@@ -382,6 +648,10 @@ mod tests {
             up: true,
         }];
         app.data = config.path().display().to_string();
+        #[cfg(windows)]
+        {
+            app.driver = Driver::Ready;
+        }
         app.connect()?;
         assert!(app.password.is_empty() && app.settings.password.is_empty());
         let ctx = egui::Context::default();
@@ -417,7 +687,17 @@ mod tests {
         }
         assert!(desktop.worker.is_none());
         assert!(desktop.answer.contains("AAAA") && desktop.answer.contains("::1"));
-        style::configure(&ctx);
+        desktop.appearance.theme.apply(&ctx);
+        #[cfg(windows)]
+        {
+            desktop.system.selected = true;
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| desktop.draw(ui));
+            frame.textures_delta.clear();
+            let painted = format!("{:?}", frame.shapes);
+            assert!(painted.contains("Reconnect via Windows"));
+            assert!(!painted.contains("test-account") && !painted.contains("secret-on-screen"));
+            desktop.system.selected = false;
+        }
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| desktop.draw(ui));
         frame.textures_delta.clear();
         let painted = format!("{:?}", frame.shapes);

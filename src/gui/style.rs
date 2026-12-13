@@ -5,61 +5,135 @@ use eframe::egui::{self, Color32, Stroke, pos2, vec2};
 #[cfg(windows)]
 use crate::platform;
 
-pub(super) const PAPER: Color32 = Color32::from_rgb(243, 246, 252);
-pub(super) const BORDER: Color32 = Color32::from_rgb(214, 223, 238);
-pub(super) const INK: Color32 = Color32::from_rgb(22, 36, 64);
-pub(super) const MUTED: Color32 = Color32::from_rgb(85, 102, 131);
-pub(super) const BLUE: Color32 = Color32::from_rgb(39, 82, 212);
-pub(super) const TINT: Color32 = Color32::from_rgb(229, 237, 255);
-pub(super) const GREEN: Color32 = Color32::from_rgb(10, 119, 86);
-pub(super) const ALERT: Color32 = Color32::from_rgb(174, 43, 61);
+use super::appearance::Theme;
+
+const BLUE: Color32 = Color32::from_rgb(39, 82, 212);
 const MINT: Color32 = Color32::from_rgb(114, 244, 203);
 
-pub(super) fn configure(ctx: &egui::Context) -> bool {
-    ctx.set_theme(egui::Theme::Light);
-    let mut style = egui::Style {
-        visuals: egui::Visuals::light(),
-        ..Default::default()
-    };
-    let v = &mut style.visuals;
-    v.panel_fill = PAPER;
-    v.window_fill = Color32::WHITE;
-    v.window_stroke = Stroke::new(1.0, BORDER);
-    v.text_edit_bg_color = Some(Color32::WHITE);
-    v.weak_text_color = Some(MUTED);
-    v.selection.bg_fill = TINT;
-    v.selection.stroke = Stroke::new(1.0, BLUE);
-    v.hyperlink_color = BLUE;
-    v.widgets.noninteractive.fg_stroke.color = INK;
-    v.widgets.noninteractive.bg_stroke.color = BORDER;
-    v.widgets.noninteractive.weak_bg_fill = PAPER;
-    for (widget, bg, border) in [
-        (&mut v.widgets.inactive, Color32::WHITE, BORDER),
-        (
-            &mut v.widgets.hovered,
-            PAPER,
-            Color32::from_rgb(138, 167, 233),
-        ),
-        (&mut v.widgets.active, TINT, BLUE),
-        (&mut v.widgets.open, TINT, BLUE),
-    ] {
-        widget.weak_bg_fill = bg;
-        widget.bg_fill = bg;
-        widget.bg_stroke = Stroke::new(1.0, border);
-        widget.fg_stroke.color = INK;
-        widget.corner_radius = 8.into();
-        widget.expansion = 0.0;
+pub(super) struct Palette {
+    pub page: Color32,
+    pub surface: Color32,
+    pub input: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub tint: Color32,
+    pub hover: Color32,
+    pub success: Color32,
+    pub danger: Color32,
+}
+
+impl Theme {
+    pub fn palette(self) -> Palette {
+        let rgb = Color32::from_rgb;
+        match self {
+            Self::Light => Palette {
+                page: rgb(243, 246, 252),
+                surface: Color32::WHITE,
+                input: rgb(250, 251, 255),
+                border: rgb(203, 214, 232),
+                text: rgb(22, 36, 64),
+                muted: rgb(78, 96, 126),
+                accent: BLUE,
+                tint: rgb(229, 237, 255),
+                hover: rgb(238, 243, 255),
+                success: rgb(5, 111, 78),
+                danger: rgb(176, 37, 57),
+            },
+            Self::Dark => Palette {
+                page: rgb(15, 20, 31),
+                surface: rgb(26, 34, 49),
+                input: rgb(20, 27, 40),
+                border: rgb(61, 77, 103),
+                text: rgb(235, 241, 253),
+                muted: rgb(171, 186, 211),
+                accent: rgb(152, 185, 255),
+                tint: rgb(37, 58, 97),
+                hover: rgb(41, 53, 74),
+                success: rgb(86, 224, 178),
+                danger: rgb(255, 146, 155),
+            },
+            Self::Amoled => Palette {
+                page: Color32::BLACK,
+                surface: Color32::BLACK,
+                input: rgb(9, 10, 13),
+                border: rgb(56, 60, 69),
+                text: rgb(246, 247, 250),
+                muted: rgb(178, 183, 196),
+                accent: rgb(139, 195, 255),
+                tint: rgb(12, 37, 63),
+                hover: rgb(24, 27, 34),
+                success: MINT,
+                danger: rgb(255, 139, 153),
+            },
+        }
     }
-    style.spacing.item_spacing = vec2(9.0, 8.0);
-    style.spacing.interact_size.y = 36.0;
-    style.spacing.button_padding = vec2(10.0, 8.0);
-    for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
-        style
-            .text_styles
-            .insert(kind, egui::FontId::proportional(15.0));
+
+    pub fn apply(self, ctx: &egui::Context) {
+        let p = self.palette();
+        let base = egui::Theme::from_dark_mode(self != Self::Light);
+        ctx.set_theme(base);
+        let mut style = base.default_style();
+        let v = &mut style.visuals;
+        v.panel_fill = p.page;
+        v.window_fill = p.surface;
+        v.window_stroke = Stroke::new(1.0, p.border);
+        v.extreme_bg_color = p.input;
+        v.faint_bg_color = p.hover;
+        v.text_edit_bg_color = Some(p.input);
+        v.weak_text_color = Some(p.muted);
+        v.selection.bg_fill = p.tint;
+        v.selection.stroke = Stroke::new(1.0, p.accent);
+        v.text_cursor.stroke.color = p.accent;
+        v.hyperlink_color = p.accent;
+        v.error_fg_color = p.danger;
+        if self == Self::Amoled {
+            v.window_shadow = egui::epaint::Shadow::NONE;
+            v.popup_shadow = egui::epaint::Shadow::NONE;
+        }
+        v.widgets.noninteractive.fg_stroke.color = p.text;
+        v.widgets.noninteractive.bg_stroke.color = p.border;
+        v.widgets.noninteractive.bg_fill = p.surface;
+        v.widgets.noninteractive.weak_bg_fill = p.page;
+        for (widget, bg, border) in [
+            (&mut v.widgets.inactive, p.input, p.border),
+            (&mut v.widgets.hovered, p.hover, p.accent),
+            (&mut v.widgets.active, p.tint, p.accent),
+            (&mut v.widgets.open, p.tint, p.accent),
+        ] {
+            widget.weak_bg_fill = bg;
+            widget.bg_fill = bg;
+            widget.bg_stroke = Stroke::new(1.0, border);
+            widget.fg_stroke.color = p.text;
+            widget.corner_radius = 8.into();
+            widget.expansion = 0.0;
+        }
+        style.spacing.scroll.foreground_color = true;
+        style.spacing.item_spacing = vec2(9.0, 8.0);
+        style.spacing.interact_size.y = 36.0;
+        style.spacing.button_padding = vec2(10.0, 8.0);
+        for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            style
+                .text_styles
+                .insert(kind, egui::FontId::proportional(15.0));
+        }
+        ctx.set_global_style(style);
     }
-    ctx.set_global_style(style);
-    load_fonts(ctx)
+}
+
+pub(super) fn theme_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let response = ui.add_sized([36.0, 36.0], egui::Button::new("").corner_radius(12));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let center = response.rect.center();
+    let ink = ui.style().interact(&response).fg_stroke.color;
+    ui.painter()
+        .circle_stroke(center, 8.0, Stroke::new(1.6, ink));
+    let half = egui::Rect::from_min_max(response.rect.min, response.rect.center_bottom());
+    ui.painter()
+        .with_clip_rect(half)
+        .circle_filled(center, 8.0, ink);
+    response.on_hover_text(label)
 }
 
 const MARK: [egui::Pos2; 5] = [
@@ -107,7 +181,7 @@ pub(super) fn icon() -> egui::IconData {
     }
 }
 
-fn load_fonts(ctx: &egui::Context) -> bool {
+pub(super) fn load_fonts(ctx: &egui::Context) -> bool {
     #[cfg(windows)]
     let paths = [platform::system_dir()
         .map(|p| p.join(r"..\Fonts\msyh.ttc"))

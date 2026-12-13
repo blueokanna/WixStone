@@ -18,6 +18,8 @@ The native release binary is `target/release/WixStone` or `target\release\WixSto
 
 The default `gui` feature builds one executable with both interfaces. Launching without arguments opens a window on Windows and in Linux X11 or Wayland sessions. Linux uses the terminal when both display variables are empty. Use `WixStone --cli` for a terminal session and `WixStone --gui -C client.conf` to load a specific GUI configuration. Diagnostic commands such as `--check` keep their standard streams. The GUI needs an OpenGL driver. Chinese text uses Microsoft YaHei, PingFang or Noto Sans CJK when available. The fallback language is English. Live sessions require the same capture and session-lock permissions in either interface. Windows requires [Npcap](https://npcap.com/#download) for packet I/O.
 
+The GUI saves just `light`, `dark` or `amoled` when the user selects a theme. The preference file is `%APPDATA%\WixStone\theme` on Windows, `~/Library/Application Support/WixStone/theme` on macOS and `$XDG_CONFIG_HOME/WixStone/theme` on Linux (default `~/.config/WixStone/theme`). Delete it to restore the light theme. A missing or invalid preference leaves sign-in available. If the directory is read-only, theme changes last for the current session.
+
 For system services and headless machines, omit desktop dependencies.
 
 ```sh
@@ -30,7 +32,9 @@ Both builds use the same executable name. Use separate `--target-dir` paths to r
 
 ## Windows driver deployment
 
-Only the Windows GUI provides the **Enable Npcap** action. It checks the local driver service and system libraries before requesting installation. Administrator approval applies to the installer or the service start operation. WixStone stays at its original privilege level and never passes login credentials to setup. The CLI requires an existing Npcap installation for live sessions.
+Both Windows builds support `WixStone.exe --system-lan -n "Ethernet"` with an existing wired 802.1X profile and no Npcap. This calls [Windows Wired AutoConfig](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-lan) on one physical adapter, without forwarding application credentials. The GUI-enabled executable can request approval to start `dot3svc`. For a headless deployment, start that service separately. Check the actual authentication result in Windows. The command exits once Windows processes the reconnect request.
+
+The desktop opens in **WixStone direct** even on machines without a driver. Direct Ruijie and CERNET packet I/O on Windows requires the [Npcap filter driver and libraries](https://npcap.com/guide/npcap-internals.html). The Rust client loads the system Npcap library at runtime and checks its identity with [`pcap_lib_version`](https://npcap.com/guide/npcap-devguide.html). Only the Windows GUI provides **Enable Npcap**. Downloads and signature checks can be cancelled before the handoff to Windows. Administrator approval applies to the installer or the service start operation. WixStone stays at its original privilege level and waits for an explicit sign-in after setup. The CLI requires an existing Npcap installation for direct sessions.
 
 The standard build contains no Npcap binaries. After the user requests setup it looks for `npcap-1.90.exe` beside `WixStone.exe`, then uses HTTPS on `npcap.com` if the file is absent. A local package must match the same pinned SHA-256 digest as the download. Authenticode verification uses cached trust information for offline packages. A machine missing a required trust anchor may need connectivity before setup. Review the [Npcap license](https://github.com/nmap/npcap/blob/master/LICENSE) before use.
 
@@ -102,6 +106,10 @@ Each binary resides in `target/<target>/release/WixStone`. Check the router's CP
 
 ## Verification scope
 
-The offline suite covers complete Start frames, both MD5 variants, V2 verification, V3/V4 reference digests for 256 challenges, address changes, heartbeat counters, retransmission limits, DHCP transitions, input truncation and configuration persistence. DNS tests use IPv4 and IPv6 loopback sockets on ephemeral ports. They exercise A and AAAA answers, duplicate records, single-family answers and TCP retry after UDP truncation. The Linux packet test creates a private network namespace and a veth pair in Rust. CI runs it separately with elevated privileges and `iproute2`. Ordinary test runs skip this test. These checks do not establish compatibility with a particular campus deployment.
+The offline suite covers complete Start frames, both MD5 variants, V2 verification, V3/V4 reference digests for 256 challenges, address changes, heartbeat counters, retransmission limits, DHCP transitions, input truncation and configuration persistence. DNS tests use IPv4 and IPv6 loopback sockets on ephemeral ports. They exercise interface binding, A and AAAA answers, duplicate records, single-family answers and TCP retry after UDP truncation.
+
+The Linux packet test creates a veth pair and a second route in a private network namespace. It checks that an unbound socket follows the new default route while an interface-bound socket retains its original source address. It then tests EAPOL delivery and reopening after a link interruption. CI runs it separately with elevated privileges and `iproute2`. Ordinary test runs skip this test.
+
+On a network that permits concurrent connections, verify Ethernet authentication first. Look up a campus destination on the Network tab before and after connecting Wi-Fi. Compare the system source addresses and repeat the lookup with `--resolve HOST -n INTERFACE --dns SERVER` using a campus resolver. Check for uninterrupted heartbeats in the direct session. For a Windows profile, check the Ethernet status in Windows after submitting the request.
 
 For deployment verification, confirm the adapter name and link state, validate the intended configuration with `--check`, then run in the foreground. Confirm server acceptance, the expected IPv4 and IPv6 addresses in `--list-interfaces`, and DNS answers for a known campus host via `--resolve`. Verify connectivity across multiple heartbeat intervals and graceful logoff. Record the platform, client version, mode and sanitized error text for diagnosis. Exclude credentials and packet contents from issue reports.

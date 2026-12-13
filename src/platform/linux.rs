@@ -170,9 +170,32 @@ mod tests {
         };
         let a = adapter("mr-test0")?;
         let b = adapter("mr-test1")?;
-        for arp in [false, true] {
-            let mut tx = Link::open(a, arp)?;
-            let mut rx = Link::open(b, arp)?;
+        ip(&["addr", "add", "192.0.2.2/24", "dev", &a.name])?;
+        ip(&["route", "add", "default", "dev", &a.name, "metric", "200"])?;
+        let mut wired = a.clone();
+        wired.refresh()?;
+        let target = std::net::SocketAddr::from(([203, 0, 113, 53], 53));
+        let source = |selected: Option<&Interface>| -> Result<std::net::IpAddr> {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+            if let Some(nic) = selected {
+                nic.bind_socket(&socket, false)?;
+            }
+            socket.connect(&target.into())?;
+            Ok(socket.local_addr()?.as_socket().unwrap().ip())
+        };
+        assert_eq!(source(None)?, wired.ip);
+        let mut tx = Link::open(&wired, false)?;
+        let mut rx = Link::open(b, false)?;
+        ip(&[
+            "link", "add", "other0", "type", "veth", "peer", "name", "other1",
+        ])?;
+        ip(&["link", "set", "other1", "up"])?;
+        ip(&["addr", "add", "198.51.100.2/24", "dev", "other0"])?;
+        ip(&["link", "set", "other0", "up"])?;
+        ip(&["route", "add", "default", "dev", "other0", "metric", "10"])?;
+        assert_eq!(source(None)?, std::net::IpAddr::from([198, 51, 100, 2]));
+        assert_eq!(source(Some(&wired))?, wired.ip);
+        let exchange = |tx: &mut Link, rx: &mut Link| -> Result<()> {
             let mut frame = [0; 60];
             frame[..6].copy_from_slice(&PAE);
             frame[6..12].copy_from_slice(&a.mac);
@@ -182,7 +205,17 @@ mod tests {
             let size = rx.receive(&mut buf)?;
             assert_eq!(&buf[..size], &frame);
             assert_eq!(rx.receive(&mut buf)?, 0);
-        }
-        Ok(())
+            Ok(())
+        };
+        exchange(&mut tx, &mut rx)?;
+        drop((tx, rx));
+        exchange(&mut Link::open(&wired, true)?, &mut Link::open(b, true)?)?;
+        ip(&["link", "set", &wired.name, "down"])?;
+        wired.refresh()?;
+        assert!(!wired.up);
+        ip(&["link", "set", &wired.name, "up"])?;
+        wired.refresh()?;
+        assert!(wired.up);
+        exchange(&mut Link::open(&wired, false)?, &mut Link::open(b, false)?)
     }
 }

@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+mod transport;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::platform::Interface;
 use anyhow::{Context, Result, ensure};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolveHosts, ResolverConfig};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use tokio::time::{Instant, timeout_at};
+use transport::Transport;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Servers {
@@ -49,18 +52,43 @@ impl Servers {
     }
 
     pub fn resolve(self, host: &str) -> Result<Vec<IpAddr>> {
+        self.resolve_on(host, None)
+    }
+
+    pub fn resolve_on(self, host: &str, nic: Option<&Interface>) -> Result<Vec<IpAddr>> {
         let host = hostname(host)?;
         if let Ok(ip) = host.parse() {
             return Ok(vec![ip]);
         }
-        let servers = self
+        lookup(&host, self.configs(nic)?, nic)
+    }
+
+    fn configs(self, nic: Option<&Interface>) -> Result<Vec<NameServerConfig>> {
+        let mut servers = Vec::new();
+        for ip in self
             .v4
-            .into_iter()
             .map(IpAddr::V4)
+            .into_iter()
             .chain(self.v6.map(IpAddr::V6))
-            .map(NameServerConfig::udp_and_tcp)
-            .collect();
-        lookup(&host, servers)
+        {
+            let mut server = NameServerConfig::udp_and_tcp(ip);
+            if let Some(nic) = nic
+                && !ip.is_loopback()
+            {
+                let Some(source) = nic.source_for(ip) else {
+                    continue;
+                };
+                for connection in &mut server.connections {
+                    connection.bind_addr = Some(SocketAddr::new(source, 0));
+                }
+            }
+            servers.push(server);
+        }
+        ensure!(
+            !servers.is_empty() || (self.v4.is_none() && self.v6.is_none()),
+            "no configured DNS server has a usable source address on the selected interface"
+        );
+        Ok(servers)
     }
 }
 
@@ -91,7 +119,11 @@ pub fn hostname(input: &str) -> Result<String> {
     Ok(name)
 }
 
-fn lookup(host: &str, servers: Vec<NameServerConfig>) -> Result<Vec<IpAddr>> {
+fn lookup(
+    host: &str,
+    servers: Vec<NameServerConfig>,
+    nic: Option<&Interface>,
+) -> Result<Vec<IpAddr>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -105,7 +137,7 @@ fn lookup(host: &str, servers: Vec<NameServerConfig>) -> Result<Vec<IpAddr>> {
                 .map(|address| address.ip())
                 .collect())
         } else {
-            explicit_lookup(host, servers, deadline).await
+            explicit_lookup(host, servers, deadline, nic).await
         }
     });
     // An OS resolver may still be waiting on a blocking system call.
@@ -121,10 +153,11 @@ async fn explicit_lookup(
     host: &str,
     servers: Vec<NameServerConfig>,
     deadline: Instant,
+    nic: Option<&Interface>,
 ) -> Result<Vec<IpAddr>> {
     let mut builder = Resolver::builder_with_config(
         ResolverConfig::from_name_servers(servers),
-        TokioRuntimeProvider::default(),
+        Transport::new(nic),
     );
     let options = builder.options_mut();
     options.use_hosts_file = ResolveHosts::Never;
@@ -255,10 +288,50 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn explicit_dns_keeps_only_reachable_transports_without_system_fallback() -> Result<()> {
+        let mut nic = Interface {
+            name: "wired".into(),
+            index: 2,
+            mac: [2; 6],
+            up: true,
+            ip: Ipv4Addr::UNSPECIFIED,
+            mask: Ipv4Addr::UNSPECIFIED,
+            ipv6: Default::default(),
+        };
+        let dual = Servers::parse("192.0.2.53", "2001:db8::53")?;
+        assert!(dual.configs(Some(&nic)).is_err());
+        nic.ipv6.insert("2001:db8::2".parse()?);
+        let v6 = dual.configs(Some(&nic))?;
+        assert_eq!(v6.len(), 1);
+        assert!(v6[0].ip.is_ipv6());
+        nic.ip = "192.0.2.2".parse()?;
+        let servers = dual.configs(Some(&nic))?;
+        assert_eq!(servers.len(), 2);
+        for server in servers {
+            for connection in server.connections {
+                assert_eq!(
+                    connection.bind_addr.unwrap().ip(),
+                    nic.source_for(server.ip).unwrap()
+                );
+            }
+        }
+        nic.up = false;
+        assert!(dual.configs(Some(&nic)).is_err());
+        assert!(
+            Servers::parse("127.0.0.1", "")?.configs(Some(&nic))?[0]
+                .connections
+                .iter()
+                .all(|c| c.bind_addr.is_none())
+        );
+        Ok(())
+    }
+
     fn local_lookup(
         bind: IpAddr,
         families: &'static [u16],
         truncate_a: bool,
+        interface: Option<&Interface>,
     ) -> Result<Vec<IpAddr>> {
         let socket = UdpSocket::bind((bind, 0))?;
         let addr = socket.local_addr()?;
@@ -266,6 +339,7 @@ mod tests {
         let mut server = NameServerConfig::udp_and_tcp(bind);
         for connection in &mut server.connections {
             connection.port = addr.port();
+            connection.bind_addr = interface.map(|_| SocketAddr::new(bind, 0));
         }
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
@@ -308,7 +382,7 @@ mod tests {
             stream.write_all(&reply)?;
             Ok(())
         });
-        let result = lookup(NAME, vec![server]);
+        let result = lookup(NAME, vec![server], interface);
         udp.join().unwrap()?;
         tcp.join().unwrap()?;
         result
@@ -339,6 +413,7 @@ mod tests {
                 NAME,
                 vec![server],
                 tokio::time::Instant::now() + Duration::from_millis(750),
+                None,
             ));
             responder.join().unwrap()?;
             result
@@ -349,16 +424,40 @@ mod tests {
     }
 
     #[test]
+    fn interface_bound_udp_and_tcp_work_on_both_loopback_families() -> Result<()> {
+        let loopback = getifaddrs::getifaddrs()?
+            .find(|i| i.index.is_some() && i.flags.contains(getifaddrs::InterfaceFlags::LOOPBACK))
+            .context("no loopback interface")?;
+        let nic = Interface {
+            name: loopback.name,
+            index: loopback.index.unwrap(),
+            mac: [0; 6],
+            up: true,
+            ip: Ipv4Addr::LOCALHOST,
+            mask: Ipv4Addr::UNSPECIFIED,
+            ipv6: Default::default(),
+        };
+        for bind in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let result = local_lookup(bind, &[1], true, Some(&nic))?;
+            assert_eq!(result, [IpAddr::from([192, 0, 2, 9])]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn explicit_servers_return_both_families_and_retry_truncated_udp_over_tcp() -> Result<()> {
         let v4: IpAddr = "192.0.2.9".parse()?;
         let v6: IpAddr = "2001:db8::9".parse()?;
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut both = local_lookup(local, &[1, 28], true)?;
+        let mut both = local_lookup(local, &[1, 28], true, None)?;
         both.sort();
         assert_eq!(both, [v4, v6]);
-        assert_eq!(local_lookup(local, &[28], false)?, [v6]);
+        assert_eq!(local_lookup(local, &[28], false, None)?, [v6]);
         assert_eq!(
-            local_lookup(IpAddr::V6(Ipv6Addr::LOCALHOST), &[1], false)?,
+            local_lookup(IpAddr::V6(Ipv6Addr::LOCALHOST), &[1], false, None)?,
             [v4]
         );
         Ok(())

@@ -60,8 +60,19 @@ pub(super) fn library() -> Result<Library> {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }
-    .context("load Npcap from System32\\Npcap")?;
-    Ok(dll.into())
+    .context("WixStone direct requires Npcap in System32\\Npcap. For a Windows wired profile use --system-lan -n <interface>")?;
+    let lib = Library::from(dll);
+    // SAFETY: pcap_lib_version returns a library-owned, NUL-terminated string.
+    // Inspect it before the library can be unloaded.
+    let is_npcap = unsafe {
+        let version = lib.get::<unsafe extern "C" fn() -> *const c_char>(c"pcap_lib_version")?();
+        !version.is_null() && CStr::from_ptr(version).to_bytes().starts_with(b"Npcap ")
+    };
+    ensure!(
+        is_npcap,
+        "Expected Npcap in System32\\Npcap. Repair the Npcap installation."
+    );
+    Ok(lib)
 }
 
 #[cfg(unix)]

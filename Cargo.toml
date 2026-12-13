@@ -22,6 +22,7 @@ include = [
 default = ["gui"]
 gui = [
     "dep:eframe",
+    "dep:core-foundation",
     "dep:sha2",
     "windows-sys/Win32_Networking_WinHttp",
     "windows-sys/Win32_Security_Cryptography",
@@ -29,7 +30,6 @@ gui = [
     "windows-sys/Win32_Storage_FileSystem",
     "windows-sys/Win32_System_Com",
     "windows-sys/Win32_System_Registry",
-    "windows-sys/Win32_System_Services",
     "windows-sys/Win32_UI_Shell",
     "windows-sys/Win32_UI_WindowsAndMessaging",
 ]
@@ -62,12 +62,16 @@ tokio = { version = "1", features = ["net", "rt", "time"] }
 md-5 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 rpassword = "7.5.5"
 shlex = "2.0.1"
+socket2 = { version = "0.6.7", features = ["all"] }
 tempfile = "3.27.0"
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 signal-hook-registry = "1.4.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10.1", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 libloading = "0.9.1"
@@ -77,8 +81,10 @@ sha2 = { version = "0.11.3", optional = true }
 windows-sys = { version = "0.101.0", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Console",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

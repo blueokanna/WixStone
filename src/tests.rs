@@ -387,5 +387,18 @@ fn dhcp_reauthenticates_once_and_preserves_the_lease() {
         }
         assert!(s.online());
         assert!(s.tick(secs(120)).is_empty());
+
+        let restart = sent(s.start_link(net, mode, secs(121)));
+        assert!(!s.online());
+        assert!(s.logoff().is_none());
+        if mode == Dhcp::Reauthenticate {
+            assert_eq!(restart[41 + 98], 1);
+        }
+        s.receive(&incoming(1, 6, &[1]), secs(122));
+        s.receive(&challenge(), secs(122));
+        assert!(matches!(
+            s.receive(&incoming(3, 7, &[]), secs(122)).as_slice(),
+            [Effect::Renew]
+        ));
     }
 }

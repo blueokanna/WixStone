@@ -2,24 +2,23 @@
 mod download;
 mod installer;
 
-use std::io;
-use std::ptr::null;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use super::windows::service_status;
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_CANCELLED, ERROR_FAIL_NOACTION_REBOOT, ERROR_INSTALL_ALREADY_RUNNING,
         ERROR_INSTALL_PLATFORM_UNSUPPORTED, ERROR_SERVICE_ALREADY_RUNNING,
-        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS_REBOOT_REQUIRED,
+        ERROR_SUCCESS_REBOOT_REQUIRED,
     },
-    System::Services::*,
+    System::Services::{SERVICE_RUNNING, SERVICE_STOPPED},
 };
-use windows_sys::core::w;
 
 pub(crate) use installer::Source;
 
-const INSTALLER: &str = "npcap-1.90.exe";
+pub(crate) const INSTALLER: &str = "npcap-1.90.exe";
 const SIZE: usize = 1_325_256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,53 +34,12 @@ pub(crate) enum Outcome {
     Restart,
 }
 
-struct Service(SC_HANDLE);
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        // SAFETY: this wrapper owns exactly one successfully opened service handle.
-        unsafe { CloseServiceHandle(self.0) };
-    }
-}
-
-fn service_status() -> io::Result<Option<u32>> {
-    // SAFETY: both service handles are live for the query and the output is writable.
-    unsafe {
-        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
-        if scm.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let manager = Service(scm);
-        let service = OpenServiceW(manager.0, w!("npcap"), SERVICE_QUERY_STATUS);
-        if service.is_null() {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        let driver = Service(service);
-        let mut status = SERVICE_STATUS::default();
-        if QueryServiceStatus(driver.0, &mut status) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(status.dwCurrentState))
-    }
-}
-
 pub(crate) fn required_action() -> Result<Option<Action>> {
     let path = super::npcap_path()?;
     if path.try_exists()? && path.with_file_name("Packet.dll").try_exists()? {
-        match service_status().context("query Npcap driver")? {
+        match service_status("npcap").context("query Npcap driver")? {
             Some(SERVICE_RUNNING) => {
-                let library = super::pcap::library()?;
-                // SAFETY: check the documented pcap_lib_version export without opening an adapter.
-                unsafe {
-                    library.get::<unsafe extern "C" fn() -> *const std::ffi::c_char>(
-                        c"pcap_lib_version",
-                    )?
-                };
+                super::pcap::library()?;
                 return Ok(None);
             }
             Some(SERVICE_STOPPED) => return Ok(Some(Action::Start)),
@@ -92,16 +50,73 @@ pub(crate) fn required_action() -> Result<Option<Action>> {
     Ok(Some(Action::Install(Source::locate()?)))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    #[default]
+    Checking,
+    Downloading(u8),
+    Verifying,
+    Authorizing,
+    Waiting,
+    Cancelled,
+}
+
+impl Stage {
+    pub(crate) fn can_cancel(self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading(_) | Self::Verifying
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Progress(Mutex<Stage>);
+
+impl Progress {
+    pub(crate) fn stage(&self) -> Stage {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut stage = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if stage.can_cancel() {
+            *stage = Stage::Cancelled;
+        }
+    }
+
+    // Cancellation and the handoff to Windows must be mutually exclusive.
+    fn advance(&self, next: Stage) -> Result<()> {
+        let mut stage = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(*stage != Stage::Cancelled, "Npcap setup cancelled");
+        *stage = next;
+        Ok(())
+    }
+}
+
 impl Action {
-    pub(crate) fn run(self) -> Result<Outcome> {
+    pub(crate) fn run(self, progress: &Progress) -> Result<Outcome> {
+        let result = self.setup(progress);
+        if progress.stage() == Stage::Cancelled {
+            Ok(Outcome::Cancelled)
+        } else {
+            result
+        }
+    }
+
+    fn setup(&self, progress: &Progress) -> Result<Outcome> {
         let Some(current) = required_action()? else {
             return Ok(Outcome::Ready);
         };
-        ensure!(current == self, "Npcap setup changed, refresh and retry");
-        let code = match &self {
-            Self::Install(source) => source.install()?,
-            Self::Start => installer::start_driver()?,
+        ensure!(&current == self, "Npcap setup changed, refresh and retry");
+        let code = match self {
+            Self::Install(source) => source.install(progress)?,
+            Self::Start => {
+                progress.advance(Stage::Authorizing)?;
+                installer::start_driver()?
+            }
         };
+        progress.advance(Stage::Waiting)?;
         self.finish(code, || {
             required_action().is_ok_and(|action| action.is_none())
         })
@@ -136,6 +151,25 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_prevents_setup_handoff_and_leaves_windows_in_control_afterwards() -> Result<()>
+    {
+        let download = Progress::default();
+        download.advance(Stage::Downloading(42))?;
+        download.cancel();
+        assert!(download.advance(Stage::Downloading(43)).is_err());
+        assert!(download.advance(Stage::Authorizing).is_err());
+        let verified = Progress::default();
+        verified.advance(Stage::Verifying)?;
+        verified.cancel();
+        assert!(verified.advance(Stage::Authorizing).is_err());
+        let handed_off = Progress::default();
+        handed_off.advance(Stage::Authorizing)?;
+        handed_off.cancel();
+        assert_eq!(handed_off.stage(), Stage::Authorizing);
+        Ok(())
+    }
 
     #[test]
     fn distinguishes_reboot_cancel_and_verified_setup() -> Result<()> {

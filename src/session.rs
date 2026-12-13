@@ -62,6 +62,13 @@ impl<'a> Session<'a> {
         self.phase == Phase::Online
     }
 
+    pub fn start_link(&mut self, network: Network, dhcp: Dhcp, now: Duration) -> Vec<Effect> {
+        self.wire.net = network;
+        self.wire.first_dhcp = dhcp == Dhcp::Reauthenticate;
+        self.dhcp = dhcp;
+        self.start(now)
+    }
+
     pub fn start(&mut self, now: Duration) -> Vec<Effect> {
         self.peer = None;
         self.echo_key = None;

@@ -15,6 +15,33 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn system_lan_requires_a_named_adapter_and_rejects_credentials_and_other_operations() {
+    for args in [
+        vec![],
+        vec!["-n", "missing*", "--password-stdin"],
+        vec!["-n", "missing*", "-u", "account"],
+        vec!["-n", "missing*", "--check"],
+        vec!["-n", "missing*", "--list-interfaces"],
+        vec!["-n", "missing*", "--config", "unused"],
+    ] {
+        let out = program().arg("--system-lan").args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = program()
+        .args(["--system-lan", "-n", " "])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("named interface"));
+}
+
 #[test]
 fn check_and_write_preserve_other_sections_and_legacy_passwords() {
     let dir = tempfile::tempdir().unwrap();

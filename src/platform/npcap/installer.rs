@@ -1,26 +1,20 @@
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
+use crate::platform::windows::elevate;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0},
     Security::WinTrust::*,
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE},
-    System::{
-        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-        Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
-    },
-    UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
 };
-use windows_sys::core::w;
 
-use super::{INSTALLER, SIZE, download};
+use super::{INSTALLER, Progress, SIZE, Stage, download};
 use crate::platform::system_dir;
 
 const SHA256: &str = "682b57e1c05ef375931975c9d6ded40888f4bfdf9f4b11571e654f962f1199b6";
@@ -53,10 +47,15 @@ impl Source {
         })
     }
 
-    fn prepare(&self) -> Result<Verified> {
+    fn prepare(&self, progress: &Progress) -> Result<Verified> {
         match self {
-            Self::Official => Verified::stage(&download::fetch()?, SHA256, false),
+            Self::Official => {
+                let bytes = download::fetch(progress)?;
+                progress.advance(Stage::Verifying)?;
+                Verified::stage(&bytes, SHA256, false)
+            }
             Self::Local(path) => {
+                progress.advance(Stage::Verifying)?;
                 let metadata = fs::symlink_metadata(path)?;
                 ensure!(
                     metadata.is_file() && metadata.len() == SIZE as u64,
@@ -66,6 +65,7 @@ impl Source {
                 Verified::stage(&bytes, SHA256, true)
             }
             Self::Oem => {
+                progress.advance(Stage::Verifying)?;
                 let (bytes, hash) = OEM.context("missing licensed Npcap OEM package")?;
                 ensure!(
                     !hash.eq_ignore_ascii_case(SHA256),
@@ -76,9 +76,10 @@ impl Source {
         }
     }
 
-    pub(super) fn install(&self) -> Result<u32> {
-        let verified = self.prepare()?;
+    pub(super) fn install(&self, progress: &Progress) -> Result<u32> {
+        let verified = self.prepare(progress)?;
         let args = (*self == Self::Oem).then_some("/S");
+        progress.advance(Stage::Authorizing)?;
         elevate(&verified.path, args)
     }
 }
@@ -166,47 +167,6 @@ pub(super) fn start_driver() -> Result<u32> {
     elevate(&system_dir()?.join("sc.exe"), Some("start npcap"))
 }
 
-fn elevate(executable: &Path, args: Option<&str>) -> Result<u32> {
-    let args = args.map(|text| text.encode_utf16().chain([0]).collect::<Vec<_>>());
-    let name = wide(executable);
-    let cwd = wide(&system_dir()?);
-    let mut request = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: name.as_ptr(),
-        lpParameters: args.as_ref().map_or(null(), |text| text.as_ptr()),
-        lpDirectory: cwd.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    // SAFETY: the setup thread owns this COM initialization. All strings stay valid
-    // through synchronous shell execution, and the process handle is adopted once.
-    unsafe {
-        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        ensure!(hr >= 0, "COM initialization failed (0x{hr:08X})");
-        let ok = ShellExecuteExW(&mut request);
-        let error = io::Error::last_os_error();
-        CoUninitialize();
-        if ok == 0 {
-            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-                return Ok(ERROR_CANCELLED);
-            }
-            return Err(error.into());
-        }
-        let handle = request.hProcess;
-        ensure!(!handle.is_null(), "missing setup process handle");
-        let process = OwnedHandle::from_raw_handle(handle);
-        let mut code = 0;
-        if WaitForSingleObject(process.as_raw_handle(), INFINITE) != WAIT_OBJECT_0
-            || GetExitCodeProcess(process.as_raw_handle(), &mut code) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(code)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,8 +184,10 @@ mod tests {
     #[test]
     #[ignore = "downloads and checks the official installer without launching it"]
     fn verify_public_download_and_offline_copy() -> Result<()> {
-        let online = Source::Official.prepare()?;
-        let local = Source::Local(online.path.clone()).prepare()?;
+        let progress = Progress::default();
+        let online = Source::Official.prepare(&progress)?;
+        assert_eq!(progress.stage(), Stage::Verifying);
+        let local = Source::Local(online.path.clone()).prepare(&progress)?;
         assert!(File::options().write(true).open(&local.path).is_err());
         assert!(fs::remove_file(&local.path).is_err());
         let path = local.path.clone();

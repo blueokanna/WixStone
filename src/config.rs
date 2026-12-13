@@ -52,7 +52,7 @@ const FIELDS: &[(&str, char, &str, &str)] = &[
         "PingHost",
         'o',
         "ping-host",
-        "Connectivity check hostname, IPv4 or IPv6 address (0.0.0.0 disables)",
+        "Diagnostic ping on the selected interface, without restarting authentication (0.0.0.0 disables)",
     ),
     (
         "Timeout",
@@ -197,7 +197,7 @@ pub fn command() -> Command {
                 .long("resolve")
                 .value_name("HOST")
                 .conflicts_with_all(["write", "secret"])
-                .help("Resolve a hostname to IPv4 and IPv6 without authenticating"),
+                .help("Resolve A and AAAA records. Use -n with custom DNS to select an interface"),
         )
         .group(
             clap::ArgGroup::new("operation").args(["check", "list", "decode", "stop", "resolve"]),
@@ -226,6 +226,21 @@ pub fn command() -> Command {
     }
     for &(key, short, long, help) in FIELDS {
         cmd = cmd.arg(Arg::new(key).short(short).long(long).help(help));
+    }
+    #[cfg(windows)]
+    {
+        cmd = cmd.arg(
+            Arg::new("system-lan")
+                .long("system-lan")
+                .action(ArgAction::SetTrue)
+                .group("operation")
+                .requires("Nic")
+                .conflicts_with_all(["write", "config", "secret"])
+                .conflicts_with_all(FIELDS.iter().map(|f| f.0).filter(|key| *key != "Nic"))
+                .help(
+                    "Reconnect one wired interface with its Windows 802.1X profile, without Npcap",
+                ),
+        );
     }
     cmd
 }

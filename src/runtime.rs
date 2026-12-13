@@ -38,6 +38,22 @@ pub fn run() -> Result<()> {
         );
         open
     };
+    #[cfg(windows)]
+    if args.get_flag("system-lan") {
+        let name = args
+            .get_one::<String>("Nic")
+            .context("--system-lan requires -n")?;
+        ensure!(
+            !name.trim().is_empty(),
+            "--system-lan requires a named interface"
+        );
+        let interface = choose(name)?;
+        system_lan(interface)?;
+        println!(
+            "Wired reconnect request submitted to Windows. Check the 802.1X result in Windows."
+        );
+        return Ok(());
+    }
     if let Some(path) = args.get_one::<PathBuf>("decode") {
         println!("{}", profile::su_config(path)?);
         return Ok(());
@@ -49,10 +65,29 @@ pub fn run() -> Result<()> {
     if args.get_one::<String>("stop").is_some_and(|s| s == "stop") {
         return platform::stop();
     }
+    let resolve_on_interface = args.contains_id("resolve") && args.contains_id("Nic");
     let mut doc = Document::load(&args)?;
     let mut settings = doc.settings(&mut args)?;
     if let Some(host) = args.get_one::<String>("resolve") {
-        for ip in settings.dns.resolve(host)? {
+        let addresses = if resolve_on_interface
+            && (settings.dns.v4.is_some() || settings.dns.v6.is_some())
+        {
+            ensure!(
+                !settings.nic.is_empty(),
+                "supply a named interface for DNS diagnostics"
+            );
+            settings
+                .dns
+                .resolve_on(host, Some(&choose(&settings.nic)?))?
+        } else {
+            if resolve_on_interface {
+                eprintln!(
+                    "The system resolver selects its own route. Use --dns or --dns6 to bind a query to -n."
+                );
+            }
+            settings.dns.resolve(host)?
+        };
+        for ip in addresses {
             println!("{}\t{ip}", if ip.is_ipv4() { "A" } else { "AAAA" });
         }
         return Ok(());
@@ -94,6 +129,30 @@ pub fn run() -> Result<()> {
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn system_lan(interface: Interface) -> Result<()> {
+    let ready = || -> Result<()> {
+        let mut current = interface.clone();
+        current.refresh()?;
+        ensure!(
+            current.name == interface.name && current.is_wired(),
+            "select a physical Ethernet adapter and refresh the list"
+        );
+        ensure!(
+            current.up,
+            "connect the Ethernet cable and refresh the list"
+        );
+        Ok(())
+    };
+    let command = helpers::wired_command(&interface.name)?;
+    ready()?;
+    let instance = Instance::acquire(0)?;
+    platform::windows::ensure_wired_service()?;
+    ready()?;
+    ensure!(!instance.stopping(), "Windows wired request cancelled");
+    helpers::request_wired(command)
+}
+
 pub(crate) fn connect(
     settings: Settings,
     mut interface: Interface,
@@ -110,25 +169,7 @@ pub(crate) fn connect(
     if instance.stopping() {
         return Ok(());
     }
-    if settings.dhcp == Dhcp::Before {
-        helpers::renew(&settings, &mut interface, &instance)?;
-        if instance.stopping() {
-            return Ok(());
-        }
-    }
-    let link = Link::open(&interface, !settings.gateway.is_unspecified())
-        .with_context(|| format!("open interface {}", settings.nic))?;
-    report(
-        false,
-        &interface,
-        &format!(
-            "Using {} ({}, {}, {})",
-            settings.nic,
-            mac_text(interface.mac),
-            interface.ip,
-            interface.ipv6.summary()
-        ),
-    );
+    interface.refresh()?;
     let wire = Encoder {
         net: network(&settings, &interface),
         mode: settings.mode,
@@ -143,18 +184,11 @@ pub(crate) fn connect(
         settings: &settings,
         interface,
         instance,
-        link,
         session,
         start: Instant::now(),
         helpers: helpers::Monitor::default(),
     };
-    let result = client.run();
-    if let Some(frame) = client.session.logoff() {
-        let logoff = client.link.send(&frame).context("send EAPOL-Logoff");
-        result.and(logoff)
-    } else {
-        result
-    }
+    client.run()
 }
 
 fn network(settings: &Settings, interface: &Interface) -> Network {
@@ -222,17 +256,25 @@ struct Client<'a> {
     settings: &'a Settings,
     instance: Instance,
     interface: Interface,
-    link: Link,
     session: Session<'a>,
     start: Instant,
     helpers: helpers::Monitor,
 }
 
+#[derive(Debug)]
+struct LinkLost;
+
+impl std::fmt::Display for LinkLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ethernet link unavailable")
+    }
+}
+
 impl Client<'_> {
-    fn apply(&mut self, effects: Vec<Effect>) -> Result<()> {
+    fn apply(&mut self, link: &mut Link, effects: Vec<Effect>) -> Result<()> {
         for effect in effects {
             match effect {
-                Effect::Send(frame) => self.link.send(&frame)?,
+                Effect::Send(frame) => link.send(&frame).context(LinkLost)?,
                 Effect::Status(text) => (self.report)(self.session.online(), &self.interface, text),
                 Effect::Message(text) => {
                     (self.report)(
@@ -252,7 +294,7 @@ impl Client<'_> {
                         network(self.settings, &self.interface),
                         self.start.elapsed(),
                     );
-                    self.apply(next)?;
+                    self.apply(link, next)?;
                 }
                 Effect::Rejected(n) => bail!("authentication failed {n} consecutive times"),
             }
@@ -261,64 +303,166 @@ impl Client<'_> {
     }
 
     fn run(&mut self) -> Result<()> {
+        let mut attempts = 0;
+        while !self.instance.stopping() {
+            let started = Instant::now();
+            let error = match self.open_and_run(attempts) {
+                Err(error) if error.is::<LinkLost>() => error,
+                other => return other,
+            };
+            #[cfg(unix)]
+            self.instance.ready()?;
+            self.helpers.reset();
+            self.interface.up = false;
+            (self.report)(
+                false,
+                &self.interface,
+                &format!("{error:#}. Waiting for {}", self.interface.name),
+            );
+            if started.elapsed() >= Duration::from_secs(60) {
+                attempts = 0;
+            }
+            self.wait_for_link(&mut attempts)?;
+        }
+        Ok(())
+    }
+
+    fn wait_for_link(&mut self, attempts: &mut u32) -> Result<()> {
+        loop {
+            let delay = Duration::from_secs(1 << (*attempts).min(3));
+            let since = Instant::now();
+            while since.elapsed() < delay {
+                if self.instance.stopping() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if self.instance.stopping() {
+                return Ok(());
+            }
+            match platform::interfaces() {
+                Ok(list) => match self.interface.selected_in(list) {
+                    Some(nic) if nic.up => self.interface = nic,
+                    _ => {
+                        *attempts = 0;
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    *attempts += 1;
+                    if *attempts >= 5 {
+                        return Err(error.context("refresh interface during recovery"));
+                    }
+                    continue;
+                }
+            }
+            *attempts += 1;
+            ensure!(
+                *attempts <= 5,
+                "repeated packet I/O failure on {}",
+                self.interface.name
+            );
+            return Ok(());
+        }
+    }
+
+    fn open_and_run(&mut self, attempts: u32) -> Result<()> {
+        if !self.interface.up {
+            return Err(anyhow::anyhow!("link down").context(LinkLost));
+        }
+        let mut link = match Link::open(&self.interface, !self.settings.gateway.is_unspecified()) {
+            Ok(link) => link,
+            Err(error) if (1..5).contains(&attempts) => return Err(error.context(LinkLost)),
+            Err(error) => {
+                return Err(error.context(format!("open interface {}", self.interface.name)));
+            }
+        };
+        if self.settings.dhcp == Dhcp::Before {
+            helpers::renew(self.settings, &mut self.interface, &self.instance)?;
+            if self.instance.stopping() {
+                return Ok(());
+            }
+        }
+        (self.report)(
+            false,
+            &self.interface,
+            &format!(
+                "Using {} ({}, {}, {})",
+                self.interface.name,
+                mac_text(self.interface.mac),
+                self.interface.ip,
+                self.interface.ipv6.summary()
+            ),
+        );
+        let result = self.run_link(&mut link);
+        if !result.as_ref().is_err_and(|error| error.is::<LinkLost>())
+            && let Some(frame) = self.session.logoff()
+        {
+            let logoff = link.send(&frame).context("send EAPOL-Logoff");
+            return result.and(logoff);
+        }
+        result
+    }
+
+    fn run_link(&mut self, link: &mut Link) -> Result<()> {
         let mut buffer = [0; 2048];
-        let initial = self.session.start(Duration::ZERO);
-        self.apply(initial)?;
+        let initial = self.session.start_link(
+            network(self.settings, &self.interface),
+            self.settings.dhcp,
+            self.start.elapsed(),
+        );
+        if self.instance.stopping() {
+            return Ok(());
+        }
+        self.apply(link, initial)?;
         #[cfg(unix)]
         self.instance.ready()?;
         let mut refresh = Instant::now();
-        let mut unavailable = false;
         while !self.instance.stopping() {
-            if refresh.elapsed() >= Duration::from_secs(10) {
+            if refresh.elapsed() >= Duration::from_secs(5) {
                 refresh = Instant::now();
-                let before = self.interface.clone();
-                match self.interface.refresh() {
-                    Ok(()) if before != self.interface || unavailable => {
-                        unavailable = false;
-                        self.helpers.reset();
-                        self.session
-                            .update_network(network(self.settings, &self.interface));
-                        (self.report)(
-                            self.session.online(),
-                            &self.interface,
-                            &format!(
-                                "Interface {}: {}, {}",
-                                if self.interface.up { "up" } else { "down" },
-                                self.interface.ip,
-                                self.interface.ipv6.summary()
-                            ),
-                        );
+                match platform::interfaces() {
+                    Ok(list) => {
+                        let current = self
+                            .interface
+                            .selected_in(list)
+                            .filter(|nic| nic.up)
+                            .context("selected adapter disconnected or changed")
+                            .context(LinkLost)?;
+                        if current != self.interface {
+                            self.interface = current;
+                            self.helpers.reset();
+                            self.session
+                                .update_network(network(self.settings, &self.interface));
+                            (self.report)(
+                                self.session.online(),
+                                &self.interface,
+                                &format!(
+                                    "Interface {}: {}, {}",
+                                    self.interface.name,
+                                    self.interface.ip,
+                                    self.interface.ipv6.summary()
+                                ),
+                            );
+                        }
                     }
-                    Err(error) if !unavailable => {
-                        unavailable = true;
-                        self.helpers.reset();
-                        (self.report)(
-                            false,
-                            &self.interface,
-                            &format!("Interface refresh failed: {error}"),
-                        );
-                    }
-                    _ => {}
+                    Err(error) => (self.report)(
+                        self.session.online(),
+                        &self.interface,
+                        &format!("Interface enumeration failed: {error:#}"),
+                    ),
                 }
             }
             let timer = self.session.tick(self.start.elapsed());
-            self.apply(timer)?;
-            if self.helpers.poll(
-                self.session.online() && !unavailable && self.interface.up,
+            self.apply(link, timer)?;
+            self.helpers.poll(
+                self.session.online(),
                 self.settings,
                 &self.interface,
-                &mut self.link,
+                |frame| link.send(frame),
                 &|text| (self.report)(true, &self.interface, text),
-            )? {
-                (self.report)(
-                    false,
-                    &self.interface,
-                    "Connectivity check failed, restarting authentication",
-                );
-                let restart = self.session.start(self.start.elapsed());
-                self.apply(restart)?;
-            }
-            let n = self.link.receive(&mut buffer)?;
+            );
+            let n = link.receive(&mut buffer).context(LinkLost)?;
             if n == 0 {
                 continue;
             }
@@ -328,7 +472,7 @@ impl Client<'_> {
                     .observe(frame, self.settings.gateway, &self.interface);
             } else {
                 let events = self.session.receive(frame, self.start.elapsed());
-                self.apply(events)?;
+                self.apply(link, events)?;
             }
         }
         Ok(())
@@ -357,6 +501,54 @@ mod tests {
             assert_eq!(use_desktop(&args, graphical), expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn selected_adapter_survives_reordering_and_rename_but_not_replacement() {
+        let wired = Interface {
+            name: "eth0".into(),
+            index: 4,
+            mac: [2; 6],
+            ip: [192, 0, 2, 2].into(),
+            ipv6: Default::default(),
+            mask: [255, 255, 255, 0].into(),
+            up: true,
+        };
+        let wifi = Interface {
+            name: "wlan0".into(),
+            index: 2,
+            mac: [4; 6],
+            ..wired.clone()
+        };
+        let renamed = Interface {
+            name: "wired".into(),
+            ..wired.clone()
+        };
+        assert!(
+            wired
+                .selected_in(vec![wifi.clone(), wired.clone()])
+                .as_ref()
+                == Some(&wired)
+        );
+        assert!(
+            wired
+                .selected_in(vec![renamed.clone(), wifi.clone()])
+                .as_ref()
+                == Some(&renamed)
+        );
+        let replacement = Interface {
+            mac: [6; 6],
+            ..wired.clone()
+        };
+        let other_index = Interface {
+            index: 7,
+            ..wired.clone()
+        };
+        assert!(
+            wired
+                .selected_in(vec![wifi, replacement, other_index])
+                .is_none()
+        );
     }
 
     #[test]
