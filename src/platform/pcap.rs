@@ -52,9 +52,7 @@ fn library() -> Result<Library> {
     use libloading::os::windows::{
         self, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
-    let path = super::windows::system_dir()?
-        .join("Npcap")
-        .join("wpcap.dll");
+    let path = super::npcap_path()?;
     // SAFETY: restrict DLL lookup to the system driver directory and System32.
     let dll = unsafe {
         windows::Library::load_with_flags(

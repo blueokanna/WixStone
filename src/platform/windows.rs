@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, WAIT_OBJECT_0},
     NetworkManagement::IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid},
     System::{
-        Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler},
+        Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetConsoleCP, SetConsoleCtrlHandler},
         SystemInformation::GetSystemDirectoryW,
         Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject},
     },
@@ -29,6 +29,35 @@ pub(crate) fn system_dir() -> Result<PathBuf> {
         "cannot locate the Windows system directory"
     );
     Ok(PathBuf::from(String::from_utf16(&buffer[..n])?))
+}
+
+pub(crate) fn npcap_path() -> Result<PathBuf> {
+    Ok(system_dir()?.join("Npcap").join("wpcap.dll"))
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: attach only to the parent. Redirected handles supplied at startup are preserved.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn startup_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // SAFETY: both strings remain NUL-terminated and valid until the dialog returns.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), w!("WixStone"), MB_OK | MB_ICONERROR) };
+}
+
+#[cfg(feature = "gui")]
+pub(super) fn is_wired(index: u32) -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, MIB_IF_ROW2};
+    let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+    // SAFETY: the index selects the interface and the entire row is writable for the call.
+    let result = unsafe { GetIfEntry2(&mut row) };
+    const HARDWARE_INTERFACE: u8 = 1;
+    result == 0 && row.Type == IF_TYPE_ETHERNET_CSMACD && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
 }
 
 pub(super) fn device(index: u32) -> Result<String> {
@@ -64,7 +93,10 @@ unsafe extern "system" fn on_console_event(event: u32) -> i32 {
     0
 }
 
-pub struct Instance(OwnedHandle);
+pub struct Instance {
+    handle: OwnedHandle,
+    console: bool,
+}
 
 impl Instance {
     pub fn acquire(mode: u8) -> Result<Self> {
@@ -78,24 +110,25 @@ impl Instance {
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
             let handle = OwnedHandle::from_raw_handle(event);
             ensure!(!exists, "another client is running");
-            if SetConsoleCtrlHandler(Some(on_console_event), 1) == 0 {
+            let console = GetConsoleCP() != 0;
+            if console && SetConsoleCtrlHandler(Some(on_console_event), 1) == 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            Ok(Self(handle))
+            Ok(Self { handle, console })
         }
     }
 
     pub fn stopping(&self) -> bool {
         // SAFETY: self owns the event handle through this zero-timeout wait.
-        interrupted() || unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        interrupted() || unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        // SAFETY: acquire registered this exact static callback once per live instance.
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_console_event), 0);
+        if self.console {
+            // SAFETY: acquire registered this exact static callback once per live instance.
+            unsafe { SetConsoleCtrlHandler(Some(on_console_event), 0) };
         }
     }
 }

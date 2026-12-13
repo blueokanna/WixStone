@@ -162,14 +162,15 @@ impl<'a> Session<'a> {
                     actions.push(Effect::Status("Reauthenticating"));
                 }
                 self.peer = Some(src);
-                let previous_mode = self.wire.mode;
-                if self.initial_mode == Mode::Standard
+                if self.phase == Phase::Discover
+                    && self.initial_mode == Mode::Standard
                     && self.wire.profile.verification == crate::profile::Verification::Auto
                     && prompt.starts_with(b"User name")
                 {
                     self.wire.mode = Mode::Cernet;
+                    actions.push(Effect::Status("Detected CERNET from Identity request"));
                 }
-                if self.phase == Phase::Identity(id) && self.wire.mode == previous_mode {
+                if self.phase == Phase::Identity(id) {
                     return self.retry(now);
                 }
                 self.send(

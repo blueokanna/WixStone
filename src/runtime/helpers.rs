@@ -17,6 +17,11 @@ impl Job {
     fn launch(command: &mut Command, seconds: u64) -> Result<Self> {
         #[cfg(unix)]
         command.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+        #[cfg(all(windows, feature = "gui"))]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
         let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

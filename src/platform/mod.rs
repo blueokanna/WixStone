@@ -21,7 +21,9 @@ pub use unix::{Instance, effective_uid, stop};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::system_dir;
+pub(crate) use windows::{npcap_path, system_dir};
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) use windows::{attach_console, startup_error};
 #[cfg(windows)]
 pub use windows::{Instance, stop};
 
@@ -100,6 +102,19 @@ pub fn interfaces() -> Result<Vec<Interface>> {
 }
 
 impl Interface {
+    #[cfg(feature = "gui")]
+    pub fn is_wired(&self) -> bool {
+        #[cfg(windows)]
+        { windows::is_wired(self.index) }
+        #[cfg(target_os = "linux")]
+        {
+            let device = std::path::Path::new("/sys/class/net").join(&self.name);
+            device.join("device").exists() && !device.join("wireless").exists() && !device.join("phy80211").exists()
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        { false }
+    }
+
     pub fn refresh(&mut self) -> Result<()> {
         *self = interfaces()?
             .into_iter()

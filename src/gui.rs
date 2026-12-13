@@ -6,82 +6,45 @@ use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use eframe::egui::{self, Color32, RichText, TextEdit, Ui};
+use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{Dhcp, Settings};
+use crate::config::Settings;
 use crate::dns::Servers;
 use crate::platform::{self, Interface};
-use crate::profile::Verification;
-use crate::protocol::Mode;
 use crate::runtime;
 
-const ACCENT: Color32 = Color32::from_rgb(66, 219, 188);
-const INK: Color32 = Color32::from_rgb(12, 20, 32);
-const PANEL: Color32 = Color32::from_rgb(23, 35, 51);
-const MUTED: Color32 = Color32::from_rgb(157, 178, 201);
-const ALERT: Color32 = Color32::from_rgb(255, 154, 137);
+mod style;
+mod view;
+
+const HISTORY_LIMIT: usize = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    Connect,
+    Network,
+    Settings,
+    Activity,
+}
 
 pub fn open(settings: Settings) -> Result<()> {
     ensure!(settings.daemon == 0, "--gui requires -b0");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 740.0])
-            .with_min_inner_size([460.0, 500.0]),
+            .with_icon(style::icon())
+            .with_inner_size([500.0, 608.0])
+            .with_min_inner_size([380.0, 440.0]),
         ..Default::default()
     };
     eframe::run_native(
         "WixStone",
         options,
         Box::new(move |cc| {
-            let chinese = configure(&cc.egui_ctx);
+            let chinese = style::configure(&cc.egui_ctx);
             Ok(Box::new(Desktop::new(settings, chinese)))
         }),
     )
     .map_err(|e| anyhow!("desktop initialization failed: {e}"))
-}
-
-fn configure(ctx: &egui::Context) -> bool {
-    let mut style = egui::Style {
-        visuals: egui::Visuals::dark(),
-        ..Default::default()
-    };
-    style.visuals.panel_fill = INK;
-    style.visuals.extreme_bg_color = INK;
-    style.visuals.selection.bg_fill = Color32::from_rgb(15, 111, 104);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 56, 77);
-    style.spacing.item_spacing = egui::vec2(10.0, 9.0);
-    style.spacing.interact_size.y = 32.0;
-    style.spacing.button_padding = egui::vec2(13.0, 7.0);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
-    ctx.set_style(style);
-    #[cfg(windows)]
-    let paths = [platform::system_dir()
-        .map(|p| p.join(r"..\Fonts\msyh.ttc"))
-        .unwrap_or_default()];
-    #[cfg(unix)]
-    let paths = [
-        "/System/Library/Fonts/PingFang.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-    ];
-    let Some(data) = paths.into_iter().find_map(|p| std::fs::read(p).ok()) else {
-        return false;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("cjk".into(), Arc::new(egui::FontData::from_owned(data)));
-    for family in fonts.families.values_mut() {
-        family.push("cjk".into());
-    }
-    ctx.set_fonts(fonts);
-    true
 }
 
 #[derive(Default)]
@@ -108,7 +71,7 @@ impl Worker {
                 let mut activity = output.lock().unwrap_or_else(|e| e.into_inner());
                 activity.interface = Some(interface.clone());
                 activity.online = online && interface.up;
-                if activity.lines.len() == 80 {
+                if activity.lines.len() == HISTORY_LIMIT {
                     activity.lines.pop_front();
                 }
                 let t = start.elapsed().as_secs();
@@ -139,6 +102,9 @@ impl Worker {
 
 struct Desktop {
     chinese: bool,
+    page: Page,
+    online: bool,
+    missing_driver: bool,
     settings: Settings,
     adapters: Vec<Interface>,
     password: Zeroizing<String>,
@@ -156,6 +122,9 @@ impl Desktop {
     fn new(settings: Settings, chinese: bool) -> Self {
         let mut app = Self {
             chinese,
+            page: Page::Connect,
+            online: false,
+            missing_driver: false,
             data: settings
                 .data
                 .as_ref()
@@ -180,17 +149,26 @@ impl Desktop {
     }
 
     fn refresh(&mut self) {
+        #[cfg(windows)]
+        {
+            self.missing_driver = platform::npcap_path().is_ok_and(|path| !path.is_file());
+        }
         match platform::interfaces() {
             Ok(list) => {
                 if self.settings.nic.is_empty()
-                    && let Some(nic) = list.iter().find(|i| i.up).or_else(|| list.first())
+                    && let Some(nic) = list.iter().find(|i| i.up && i.is_wired())
+                        .or_else(|| list.iter().find(|i| i.up))
+                        .or_else(|| list.first())
                 {
                     self.settings.nic.clone_from(&nic.name);
                 }
                 self.adapters = list;
                 self.error.clear();
             }
-            Err(e) => self.error = format!("{e:#}"),
+            Err(e) => {
+                self.adapters.clear();
+                self.error = format!("{e:#}");
+            }
         }
     }
 
@@ -231,16 +209,22 @@ impl Desktop {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(worker) = &self.worker {
+            let mut activity = worker.activity.lock().unwrap_or_else(|e| e.into_inner());
+            self.online = activity.online;
+            if let Some(nic) = activity.interface.take()
+                && let Some(selected) = self.adapters.iter_mut().find(|i| i.index == nic.index && i.mac == nic.mac)
+            {
+                self.settings.nic.clone_from(&nic.name);
+                *selected = nic;
+            }
+            self.last.append(&mut activity.lines);
+            self.last.drain(..self.last.len().saturating_sub(HISTORY_LIMIT));
+        }
         if self.worker.as_ref().is_some_and(|w| w.task.is_finished())
             && let Some(worker) = self.worker.take()
         {
-            self.last = std::mem::take(
-                &mut worker
-                    .activity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .lines,
-            );
+            self.online = false;
             self.error = match worker.task.join() {
                 Ok(Ok(())) => String::new(),
                 Ok(Err(e)) => format!("{e:#}"),
@@ -261,262 +245,6 @@ impl Desktop {
         }
     }
 
-    fn form(&mut self, ui: &mut Ui) {
-        let tr = translate(self.chinese);
-        ui.horizontal(|ui| {
-            ui.label(tr("网络接口", "Adapter"));
-            egui::ComboBox::from_id_salt("nic")
-                .width((ui.available_width() - 102.0).max(140.0))
-                .truncate()
-                .selected_text(&self.settings.nic)
-                .show_ui(ui, |ui| {
-                    for nic in &self.adapters {
-                        ui.selectable_value(&mut self.settings.nic, nic.name.clone(), &nic.name);
-                    }
-                });
-            if ui.button(tr("刷新", "Refresh")).clicked() {
-                self.refresh();
-            }
-        });
-        if let Some(nic) = self.adapters.iter().find(|a| a.name == self.settings.nic) {
-            ui.colored_label(
-                MUTED,
-                format!(
-                    "{}    IPv4  {}    IPv6  {}",
-                    if nic.up { "UP" } else { "DOWN" },
-                    nic.ip,
-                    nic.ipv6.summary()
-                ),
-            );
-        }
-        ui.columns(2, |cols| {
-            if cols[0]
-                .add(
-                    TextEdit::singleline(&mut self.settings.username)
-                        .hint_text(tr("账号", "Username"))
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
-            {
-                self.settings.password.zeroize();
-            }
-            let hint = if self.settings.password.is_empty() {
-                tr("密码", "Password")
-            } else {
-                tr("使用已载入的凭据", "Loaded credential")
-            };
-            let response = cols[1].add(
-                TextEdit::singleline(&mut *self.password)
-                    .password(true)
-                    .hint_text(hint)
-                    .desired_width(f32::INFINITY),
-            );
-            if response.changed() {
-                self.settings.password.zeroize();
-            }
-            if let Some(mut state) = TextEdit::load_state(cols[1].ctx(), response.id) {
-                state.clear_undoer();
-                TextEdit::store_state(cols[1].ctx(), response.id, state);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (mode, label) in [
-                (Mode::Standard, tr("标准组播", "Standard")),
-                (Mode::Ruijie, tr("锐捷私有", "Ruijie")),
-                (Mode::Cernet, tr("赛尔", "CERNET")),
-            ] {
-                ui.selectable_value(&mut self.settings.mode, mode, label);
-            }
-        });
-        if self.settings.mode != Mode::Cernet {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("客户端校验", "Verification"));
-                for (kind, label) in [
-                    (Verification::Auto, tr("自动", "Auto")),
-                    (Verification::V2, "V2"),
-                    (Verification::V3V4, "V3 / V4"),
-                ] {
-                    ui.selectable_value(&mut self.settings.verification, kind, label);
-                }
-                ui.checkbox(&mut self.settings.wired, tr("有线 1X", "Wired 1X"));
-            });
-            ui.add(
-                TextEdit::singleline(&mut self.data)
-                    .hint_text(tr(
-                        "认证数据路径 · MPF 或 8021x.exe",
-                        "Profile path · MPF or 8021x.exe",
-                    ))
-                    .desired_width(f32::INFINITY),
-            );
-        } else {
-            self.settings.verification = Verification::Auto;
-            self.settings.wired = false;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("DHCP");
-            for (mode, label) in [
-                (Dhcp::Off, tr("系统管理", "System")),
-                (Dhcp::Reauthenticate, tr("二次认证", "Reauthenticate")),
-                (Dhcp::After, tr("认证后", "After")),
-                (Dhcp::Before, tr("认证前", "Before")),
-            ] {
-                ui.selectable_value(&mut self.settings.dhcp, mode, label);
-            }
-        });
-    }
-}
-
-fn translate(chinese: bool) -> impl Fn(&'static str, &'static str) -> &'static str {
-    move |zh, en| if chinese { zh } else { en }
-}
-
-fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(PANEL)
-        .inner_margin(16)
-        .corner_radius(12)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            contents(ui);
-        });
-}
-
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.draw(ctx);
-    }
-}
-
-impl Desktop {
-    fn draw(&mut self, ctx: &egui::Context) {
-        self.poll(ctx);
-        let tr = translate(self.chinese);
-        let running = self.worker.is_some();
-        let stopping = self.worker.as_ref().is_some_and(|w| w.stopping);
-        let (online, logs) = match &self.worker {
-            Some(w) => {
-                let mut activity = w.activity.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(nic) = activity.interface.take()
-                    && let Some(selected) = self
-                        .adapters
-                        .iter_mut()
-                        .find(|i| i.index == nic.index && i.mac == nic.mac)
-                {
-                    self.settings.nic.clone_from(&nic.name);
-                    *selected = nic;
-                }
-                (activity.online, activity.lines.clone())
-            }
-            None => (false, self.last.clone()),
-        };
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(INK).inner_margin(20))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("WixStone").size(28.0).strong().color(ACCENT));
-                    ui.colored_label(MUTED, "802.1X");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status = if stopping {
-                            tr("正在注销", "Disconnecting")
-                        } else if online {
-                            tr("已认证", "Authenticated")
-                        } else if running {
-                            tr("认证中", "Connecting")
-                        } else {
-                            tr("未连接", "Disconnected")
-                        };
-                        ui.colored_label(
-                            if online { ACCENT } else { MUTED },
-                            format!("●  {status}"),
-                        );
-                    });
-                });
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    card(ui, |ui| {
-                        ui.add_enabled_ui(!running, |ui| self.form(ui));
-                        if !self.error.is_empty() {
-                            ui.colored_label(ALERT, &self.error);
-                        }
-                        let text = if running {
-                            tr("断开连接", "Disconnect")
-                        } else {
-                            tr("连接网络", "Connect")
-                        };
-                        let button = egui::Button::new(RichText::new(text).strong().color(INK))
-                            .fill(if running { ALERT } else { ACCENT })
-                            .min_size(egui::vec2(ui.available_width(), 39.0));
-                        if ui.add_enabled(!stopping, button).clicked() {
-                            if let Some(w) = &mut self.worker {
-                                w.stop();
-                            } else if let Err(e) = self.connect() {
-                                self.error = format!("{e:#}");
-                            }
-                        }
-                    });
-                    card(ui, |ui| {
-                        ui.strong(tr("DNS 解析", "DNS lookup"));
-                        ui.add_enabled_ui(!running && self.query.is_none(), |ui| {
-                            ui.columns(2, |cols| {
-                                for (i, col) in cols.iter_mut().enumerate() {
-                                    let hint = if i == 0 { "IPv4 DNS" } else { "IPv6 DNS" };
-                                    if col
-                                        .add(
-                                            TextEdit::singleline(&mut self.dns[i])
-                                                .hint_text(hint)
-                                                .desired_width(f32::INFINITY),
-                                        )
-                                        .changed()
-                                    {
-                                        self.answer.clear();
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            let input = ui.add_enabled(
-                                self.query.is_none(),
-                                TextEdit::singleline(&mut self.host)
-                                    .hint_text(tr(
-                                        "域名 · DNS 留空时使用系统解析",
-                                        "Host · blank DNS uses system resolver",
-                                    ))
-                                    .desired_width(ui.available_width() - 100.0),
-                            );
-                            if input.changed() {
-                                self.answer.clear();
-                            }
-                            let enter =
-                                input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if self.query.is_some() {
-                                ui.spinner();
-                            } else if (ui.button(tr("查询", "Resolve")).clicked() || enter)
-                                && let Err(e) = self.resolve()
-                            {
-                                self.answer = format!("{e:#}");
-                            }
-                        });
-                        if !self.answer.is_empty() {
-                            ui.monospace(&self.answer);
-                        }
-                    });
-                    if !logs.is_empty() {
-                        card(ui, |ui| {
-                            ui.strong(tr("会话日志", "Session activity"));
-                            egui::ScrollArea::vertical()
-                                .id_salt("activity")
-                                .max_height(140.0)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    for line in logs {
-                                        ui.colored_label(MUTED, line);
-                                    }
-                                });
-                        });
-                    }
-                });
-            });
-    }
 }
 
 impl Drop for Desktop {

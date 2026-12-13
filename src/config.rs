@@ -125,7 +125,7 @@ const FIELDS: &[(&str, char, &str, &str)] = &[
         "Verification",
         'A',
         "verification",
-        "Ruijie verification: auto (default), v2, v3 or v4 (shared V3/V4 digest)",
+        "Verification: auto (default), v2, v3, v4 (shared V3/V4 digest) or legacy (static template)",
     ),
 ];
 
@@ -203,6 +203,12 @@ pub fn command() -> Command {
             clap::ArgGroup::new("operation").args(["check", "list", "decode", "stop", "resolve"]),
         )
         .arg(
+            Arg::new("cli")
+                .long("cli")
+                .action(ArgAction::SetTrue)
+                .help("Run in the terminal, including in a desktop session"),
+        )
+        .arg(
             Arg::new("usage")
                 .short('?')
                 .action(ArgAction::Help)
@@ -214,7 +220,7 @@ pub fn command() -> Command {
             Arg::new("gui")
                 .long("gui")
                 .action(ArgAction::SetTrue)
-                .conflicts_with_all(["operation", "write"])
+                .conflicts_with_all(["cli", "operation", "write"])
                 .help("Open the desktop client without saving credentials"),
         );
     }
@@ -522,7 +528,8 @@ impl Document {
             "" | "auto" => Verification::Auto,
             "v2" => Verification::V2,
             "v3" | "v4" => Verification::V3V4,
-            _ => bail!("Verification must be auto, v2, v3 or v4"),
+            "legacy" => Verification::Legacy,
+            _ => bail!("Verification must be auto, v2, v3, v4 or legacy"),
         };
         ensure!(
             mode != Mode::Cernet || (!wired && verification == Verification::Auto),

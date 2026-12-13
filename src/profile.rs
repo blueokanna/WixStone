@@ -39,13 +39,20 @@ pub enum Verification {
     Auto,
     V2,
     V3V4,
+    Legacy,
+}
+
+enum DigestMode {
+    Static,
+    V2 { offset: usize, code: Vec<u8> },
+    V3V4 { offset: usize },
 }
 
 pub struct Profile {
     pub verification: Verification,
     start: Template,
     challenge: Template,
-    code: Option<Vec<u8>>,
+    digest: DigestMode,
     captured: bool,
 }
 
@@ -56,7 +63,7 @@ impl Profile {
             verification: Verification::Auto,
             start: template()?,
             challenge: template()?,
-            code: None,
+            digest: DigestMode::Static,
             captured: false,
         })
     }
@@ -67,8 +74,8 @@ impl Profile {
         wired: bool,
         verification: Verification,
     ) -> Result<Self> {
-        let modern = verification == Verification::V3V4;
-        let default_dir = if cfg!(windows) || modern {
+        let use_code = matches!(verification, Verification::Auto | Verification::V2);
+        let default_dir = if cfg!(windows) || !use_code {
             None
         } else {
             Some(Path::new("/etc/WixStone"))
@@ -89,7 +96,7 @@ impl Profile {
                 }
             }
         }
-        if let Some(dir) = directory.filter(|_| !modern && executable.is_none()) {
+        if let Some(dir) = directory.filter(|_| use_code && executable.is_none()) {
             let exe = dir.join("8021x.exe");
             if exe.try_exists()? {
                 executable = Some(read_bounded(&exe, MAX_PROFILE)?);
@@ -101,44 +108,40 @@ impl Profile {
             .transpose()
             .context("invalid client PE")?;
         let version = version.or_else(|| client.as_ref().and_then(|p| p.version));
-        let mut code = client.filter(|_| !modern).map(|p| p.code.to_owned());
+        let mut code = client.map(|p| p.code);
         let captured = mpf.is_some();
-        let (start, challenge) = if let Some(data) = mpf {
-            let capture = Capture::parse(&data).context("invalid MPF profile")?;
-            if !modern && code.is_none() {
-                code = capture.code.map(<[u8]>::to_vec);
-            }
+        let (start, challenge) = if let Some(data) = &mpf {
+            let capture = Capture::parse(data).context("invalid MPF profile")?;
+            code = code.or(capture.code);
             (capture.start.to_vec(), capture.challenge.to_vec())
         } else {
-            // The short xrgsu template has no service attribute. Use the extended
-            // layout when a service is requested, even without a client file.
-            let bytes = builtin(modern || version.is_some() || wired || code.is_some());
+            let bytes = builtin(verification != Verification::Legacy || version.is_some() || wired);
             (bytes.clone(), bytes)
         };
         let mut start = Template::parse(start, version, wired).context("invalid Start template")?;
         let challenge =
             Template::parse(challenge, version, wired).context("invalid MD5 template")?;
-        ensure!(
-            verification != Verification::V2 || code.is_some(),
-            "V2 requires an 8021x.exe or MPF code section"
-        );
-        ensure!(
-            code.is_none() || challenge.check.is_some(),
-            "missing V2 verification attribute"
-        );
-        if modern {
-            let at = start.v34.context("missing Start V3/V4 attribute (0x4d)")?;
-            ensure!(
-                challenge.v34.is_some(),
-                "missing MD5 V3/V4 attribute (0x4d)"
-            );
-            start.data[at..at + 128].copy_from_slice(rj::digest(&[0; 16]).as_bytes());
-        }
+        // Keep the requested policy for CERNET discovery, independently of the Ruijie digest.
+        let digest = match (verification, code, challenge.check) {
+            (Verification::Legacy, ..) => DigestMode::Static,
+            (Verification::Auto, None, _) if start.v34.is_none() && challenge.v34.is_none() => DigestMode::Static,
+            (Verification::Auto | Verification::V2, Some(code), Some(offset)) => {
+                DigestMode::V2 { offset, code: code.to_vec() }
+            }
+            (Verification::V2, None, _) => anyhow::bail!("V2 requires an 8021x.exe or MPF code section"),
+            (Verification::V2, _, None) => anyhow::bail!("missing V2 verification attribute"),
+            (Verification::Auto | Verification::V3V4, ..) => {
+                let at = start.v34.context("missing Start V3/V4 attribute (0x4d)")?;
+                let offset = challenge.v34.context("missing MD5 V3/V4 attribute (0x4d)")?;
+                start.data[at..at + 128].copy_from_slice(rj::digest(&[0; 16]).as_bytes());
+                DigestMode::V3V4 { offset }
+            }
+        };
         Ok(Self {
             verification,
             start,
             challenge,
-            code,
+            digest,
             captured,
         })
     }
@@ -152,10 +155,10 @@ impl Profile {
             "xrgsu"
         };
         let version = &self.start.data[36..38];
-        let verification = match self.verification {
-            Verification::V3V4 => "V3/V4 enabled",
-            _ if self.code.is_some() => "V2 enabled",
-            _ => "V2 disabled",
+        let verification = match self.digest {
+            DigestMode::V3V4 { .. } => "V3/V4 enabled",
+            DigestMode::V2 { .. } => "V2 enabled",
+            DigestMode::Static => "static template",
         };
         format!("{source} {}.{:02}, {verification}", version[0], version[1])
     }
@@ -189,11 +192,14 @@ impl Profile {
                 bytes[i..i + 16].copy_from_slice(&value.octets());
             }
         }
-        if let (Some(i), Some(code), Some(seed)) = (tpl.check, &self.code, seed) {
-            bytes[i..i + 32].copy_from_slice(v2(code, seed).as_bytes());
-        }
-        if let (Verification::V3V4, Some(i), Some(seed)) = (self.verification, tpl.v34, seed) {
-            bytes[i..i + 128].copy_from_slice(rj::digest(seed).as_bytes());
+        match (&self.digest, seed) {
+            (DigestMode::V2 { offset, code }, Some(seed)) => {
+                bytes[*offset..*offset + 32].copy_from_slice(v2(code, seed).as_bytes());
+            }
+            (DigestMode::V3V4 { offset }, Some(seed)) => {
+                bytes[*offset..*offset + 128].copy_from_slice(rj::digest(seed).as_bytes());
+            }
+            _ => {}
         }
     }
 }
@@ -462,7 +468,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("data.mpf");
         std::fs::write(&file, mpf(&(0..32).collect::<Vec<_>>())).unwrap();
-        let profile = Profile::load(Some(&file), None, false, Verification::V2).unwrap();
+        let profile = Profile::load(Some(&file), None, false, Verification::Auto).unwrap();
+        let explicit = Profile::load(Some(&file), None, false, Verification::V2).unwrap();
+        assert_eq!(profile.description(), explicit.description());
         let mut start = Vec::new();
         profile.append_payload(&mut start, [2; 6], Default::default(), true, None);
         let seed = std::array::from_fn(|i| i as u8);
@@ -504,6 +512,8 @@ mod tests {
         let mut data = mpf(&[]);
         std::fs::write(&file, &data).unwrap();
         assert!(Profile::load(Some(&file), None, false, Verification::V2).is_err());
+        let auto = Profile::load(Some(&file), None, false, Verification::Auto).unwrap();
+        assert!(auto.description().contains("V3/V4 enabled"));
         let index = data
             .windows(4)
             .position(|v| v == [0x13, 0x11, 0x4d, 130])
@@ -512,6 +522,7 @@ mod tests {
         data[index] = 0x70;
         std::fs::write(&file, data).unwrap();
         assert!(Profile::load(Some(&file), None, false, Verification::V3V4).is_err());
+        assert!(Profile::load(Some(&file), None, false, Verification::Auto).is_err());
         let mut template = builtin(true);
         template[index - 16] = 0x36;
         assert!(Template::parse(template, None, false).is_err());
@@ -555,6 +566,10 @@ mod tests {
         let client = pe::parse(&image).unwrap();
         assert_eq!(client.code.len(), 32);
         assert_eq!(client.version, Some([4, 10]));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("8021x.exe"), &image).unwrap();
+        let auto = Profile::load(Some(dir.path()), None, false, Verification::Auto).unwrap();
+        assert!(auto.description().contains("V2 enabled"));
         image[60..64].fill(0xff);
         assert!(pe::parse(&image).is_err());
     }

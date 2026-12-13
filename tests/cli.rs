@@ -212,7 +212,7 @@ fn verification_modes_and_dns_override_survive_a_config_roundtrip() {
 #[cfg(feature = "gui")]
 #[test]
 fn desktop_rejects_headless_operations_and_credential_persistence() {
-    for option in ["-w", "--check", "--list-interfaces", "-k"] {
+    for option in ["--cli", "-w", "--check", "--list-interfaces", "-k"] {
         let result = program().args(["--gui", option]).output().unwrap();
         assert_eq!(result.status.code(), Some(2));
     }

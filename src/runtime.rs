@@ -13,8 +13,23 @@ use crate::profile;
 use crate::protocol::{Encoder, Mac, Mode, Network};
 use crate::session::{Effect, Session};
 
+#[cfg(feature = "gui")]
+fn use_desktop(args: &clap::ArgMatches, desktop_available: bool) -> bool {
+    args.get_flag("gui") || (desktop_available && !args.ids().any(|id| {
+        args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+    }))
+}
+
 pub fn run() -> Result<()> {
     let mut args = config::command().get_matches();
+    #[cfg(feature = "gui")]
+    let desktop = {
+        let display = cfg!(windows) || (cfg!(target_os = "linux") && ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())));
+        let open = use_desktop(&args, display);
+        ensure!(!open || !cfg!(target_os = "linux") || display, "--gui requires a Wayland or X11 session. Use --cli without a display");
+        open
+    };
     if let Some(path) = args.get_one::<PathBuf>("decode") {
         println!("{}", profile::su_config(path)?);
         return Ok(());
@@ -35,7 +50,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     #[cfg(feature = "gui")]
-    if args.get_flag("gui") {
+    if desktop {
         drop(doc);
         drop(args);
         return crate::gui::open(settings);
@@ -77,6 +92,12 @@ pub(crate) fn connect(
     profile: profile::Profile,
     report: &dyn Fn(bool, &Interface, &str),
 ) -> Result<()> {
+    let description = if settings.mode == Mode::Cernet {
+        "CERNET".to_owned()
+    } else {
+        profile.description()
+    };
+    report(false, &interface, &format!("Profile: {description}"));
     let instance = Instance::acquire(settings.daemon)?;
     if instance.stopping() {
         return Ok(());
@@ -309,6 +330,24 @@ impl Client<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn only_bare_launch_follows_the_desktop_session() -> Result<()> {
+        for (flags, graphical, expected) in [
+            (vec![], true, true),
+            (vec![], false, false),
+            (vec!["--cli"], true, false),
+            (vec!["--gui", "-C", "client.conf"], true, true),
+            (vec!["-neth0"], true, false),
+            (vec!["--password-stdin"], true, false),
+            (vec!["--resolve", "localhost"], true, false),
+        ] {
+            let args = config::command().try_get_matches_from(std::iter::once("WixStone").chain(flags))?;
+            assert_eq!(use_desktop(&args, graphical), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn explicit_masks_include_both_ipv4_prefix_extremes() -> Result<()> {

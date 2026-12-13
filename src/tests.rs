@@ -94,7 +94,7 @@ fn reference_start_templates_and_md5_responses() {
         (None, "dcef277217ecb8a4ebfb2275087bbe0b"),
         (Some([4, 10]), "71a826586d687baadd255bfad2b7d2c7"),
     ] {
-        let profile = profile(version, false);
+        let profile = Profile::load(None, version, false, crate::profile::Verification::Legacy).unwrap();
         let wire = encoder(&profile, Mode::Standard);
         let start = wire.start();
         assert_eq!(
@@ -192,12 +192,18 @@ fn ipv6_selection_and_network_refresh_reach_the_wire() {
 
 #[test]
 fn v3_v4_uses_the_server_challenge_and_tracks_retransmissions() {
-    let p = Profile::load(None, None, false, crate::profile::Verification::V3V4).unwrap();
+    let p = profile(None, false);
     let mut s = session(&p, Mode::Standard, Dhcp::Off);
     let zero = b"b464896d8135ee1da7dd2926bcbb65ae4eb77df681012a8e52ce8bf566125194ed197bcfda8f729f582a1d330d5f03ba48245a8325f1215ebbe4cf9c1ca25b0b";
     assert_eq!(attribute(&sent(s.start(ZERO)), 0x4d), zero);
-    let id = sent(s.receive(&incoming(1, 5, b"\x01User name"), ZERO));
+    let id = sent(s.receive(&incoming(1, 5, &[1]), ZERO));
     assert_eq!(attribute(&id, 0x4d), zero);
+    let explicit = Profile::load(None, None, false, crate::profile::Verification::V3V4).unwrap();
+    let mut pinned = session(&explicit, Mode::Standard, Dhcp::Off);
+    pinned.start(ZERO);
+    let prompt = incoming(1, 5, b"\x01User name");
+    assert_eq!(sent(pinned.receive(&prompt, ZERO)), id);
+    assert_eq!(sent(s.receive(&prompt, ZERO)), id);
     let reply = sent(s.receive(&challenge(), ZERO));
     assert_eq!(attribute(&reply, 0x4d), b"017a6384bd68659a0ac3f9094e91a1fd2dfe7075fcb880dbf44e687575ec593690ba5f172fcb37a45a360845569acb341c3cdd8380158a4a32b28b059945f239");
     assert_eq!(sent(s.receive(&challenge(), secs(1))), reply);
