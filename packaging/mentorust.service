@@ -1,0 +1,26 @@
+[Unit]
+Description=Mentorust wired 802.1X supplicant
+After=network.target
+ConditionPathExists=/etc/mentorust.conf
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mentorust --config /etc/mentorust.conf -b0 -d0
+Restart=on-abnormal
+RestartSec=15s
+TimeoutStopSec=10s
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

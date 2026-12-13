@@ -1,0 +1,97 @@
+.TH MENTORUST 1 "December 2026" "Mentorust 0.1.0"
+.SH NAME
+mentorust \- wired 802.1X supplicant for Ruijie and CERNET
+.SH SYNOPSIS
+.B mentorust
+.RI [ options ]
+.SH DESCRIPTION
+Mentorust handles EAP-MD5 authentication, client verification, heartbeats,
+reauthentication and logoff on an Ethernet interface.
+Missing credentials are requested interactively when a terminal is available.
+.SH OPTIONS
+.TP
+.B \-h, \-\-help
+List all options, including long names.
+.TP
+.B \-\-list-interfaces
+List adapters with MAC addresses, IPv4 addresses and link status.
+.TP
+.B \-\-check
+Check configuration and profile data without opening a live session.
+.TP
+.BI \-C " file"
+Read an alternate UTF-8 INI file.
+.TP
+.B \-w
+Save effective settings and the reversibly encoded password by atomic replacement.
+.TP
+.BI \-n " interface"
+Select a network interface by name.
+.TP
+.BI \-u " username"
+Set the account name.
+.TP
+.BI \-\-password-file " file"
+Read a single password line from a private file.
+.TP
+.B \-\-password-stdin
+Read a single password line from standard input.
+.TP
+.BI \-p " password"
+Legacy password option. Process arguments may be visible to other users.
+.TP
+.BI \-a " mode"
+Select standard multicast (0), Ruijie multicast (1) or CERNET (2).
+.TP
+.BI \-S " service"
+Select the default service (0) or Ruijie wired 1X (1).
+.TP
+.BI \-d " mode"
+Use system addressing (0), renew and reauthenticate (1), renew after login (2)
+or renew before login (3).
+.TP
+.BI \-c " command"
+Run a DHCP executable with arguments. The token {interface} expands to the
+selected adapter name. Commands are executed without shell evaluation.
+.TP
+.BI \-i " ip" " \-m " mask " \-g " gateway " \-s " dns
+Set IPv4 parameters advertised to the authenticator. A gateway also enables ARP monitoring.
+.TP
+.BI \-o " host"
+Check an IPv4 address with ping once a minute. The default 0.0.0.0 disables checks.
+.TP
+.BI \-t " seconds" " \-e " seconds " \-r " seconds
+Set the handshake timeout, heartbeat interval and reconnect delay.
+Defaults are 8, 30 and 15 seconds. A heartbeat interval of zero disables the timer.
+.TP
+.BI \-l " count"
+Stop after this many consecutive authentication rejections (default 8, zero unlimited).
+.TP
+.BI \-v " major.minor"
+Override the client version.
+.TP
+.BI \-f " path"
+Select an MPF profile, client executable or directory containing 8021x.exe.
+.TP
+.BI \-q " file"
+Decode SuConfig.dat to standard output and exit.
+.TP
+.BI \-y " seconds"
+Request Linux desktop notifications lasting up to 20 seconds. Zero disables them.
+.TP
+.BI \-b " mode"
+Run in the foreground (0), detach silently (1), detach with output (2) or
+append to /var/log/mentorust.log (3). Detaching is available on Unix.
+.TP
+.B \-k, \-k1
+Stop the running client or restart it with the supplied options.
+.SH FILES
+.TP
+.I /etc/mentorust.conf
+Default Unix configuration file. Restrict access to the owner.
+.TP
+.I /var/run/mentorust.pid, /var/run/mentorust.sock
+Session lock and control socket.
+.SH EXIT STATUS
+Zero on normal shutdown or a successful offline command, one on runtime or
+configuration errors, and two on command-line syntax errors.

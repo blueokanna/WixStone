@@ -1,0 +1,68 @@
+[package]
+name = "mentorust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["blueokanna <blueokanna@gmail.com>"]
+description = "Wired 802.1X supplicant for Ruijie and CERNET networks, written in Rust"
+repository = "https://github.com/blueokanna/mentorust"
+license = "GPL-3.0-only"
+include = [
+    "src/**/*.rs",
+    "tests/*.rs",
+    "src/mentorust.conf",
+    "/README*.md",
+    "BuildGuide.md",
+    "mentorust.1",
+    "LICENSE",
+    "NOTICE",
+    "packaging/mentorust.service",
+]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", default-features = false, features = [
+    "std",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
+encoding_rs = "0.8.44"
+getifaddrs = "0.6.2"
+hex = "0.4.3"
+md-5 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+rpassword = "7.5.5"
+shlex = "2.0.1"
+tempfile = "3.27.0"
+zeroize = "1.9.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+signal-hook-registry = "1.4.9"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+libloading = "0.9.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

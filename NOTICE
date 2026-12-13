@@ -1,0 +1,8 @@
+Mentorust is a Rust implementation of the wired 802.1X client.
+The Rust rewrite and project rename were made in December 2026.
+
+Upstream copyright notice for the original client and protocol templates
+Copyright (C) 2009 HustMoon Studio
+
+This work is licensed under the GNU General Public License version 3.
+See LICENSE for the full terms and disclaimer of warranty.

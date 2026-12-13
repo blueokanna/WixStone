@@ -1,0 +1,8 @@
+/target/
+/mentorust.conf
+*.log
+*.mpf
+SuConfig.dat
+8021x.exe
+*~
+.DS_Store
