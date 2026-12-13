@@ -6,16 +6,21 @@ WixStone is a wired IEEE 802.1X supplicant for Ruijie and CERNET campus networks
 
 ## Desktop client
 
-The default build includes the desktop client. On Windows, run the following commands from the project directory.
+On Windows, double-click `WixStone.exe`. If the sign-in page shows **Enable Npcap**, click it, approve the Windows prompt and complete the official setup wizard. WixStone checks the driver again and refreshes the adapters. Sign in when **Connect** appears. If the installed driver is stopped, choose **Start Npcap** to start the service. Opening the app or pressing Enter in a credential field never initiates setup.
+
+If the campus network blocks internet access before sign-in, download `npcap-1.90.exe` from the [official archive](https://npcap.com/dist/) in advance. Place it beside `WixStone.exe` and open WixStone or refresh the adapters. The standard build prefers this file and downloads directly from npcap.com only when it is absent. Both paths require the pinned SHA-256 digest and a valid Windows signature. If verification fails, check the log, remove the invalid file and refresh. The standard build excludes the driver under the [Npcap license](https://github.com/nmap/npcap/blob/master/LICENSE).
 
 ```powershell
 cargo build --locked --release
-.\target\release\WixStone.exe --gui
+.\target\release\WixStone.exe
 ```
 
-Select the wired adapter, enter the account credentials and choose the multicast and verification modes required by the network operator. The window shows interface addresses, authentication state and the last 80 session events. Disconnecting or closing the window requests logoff. The GUI runs in the foreground (`-b0`) and leaves credentials off disk. DNS diagnostics work independently of login.
+On Linux, starting without arguments opens the window when `DISPLAY` or `WAYLAND_DISPLAY` is set and uses the terminal otherwise. Use `--cli` to force terminal mode. With arguments, commands run in the terminal unless you pass `--gui`, as in `WixStone --gui -C client.conf`. On macOS, use `--gui` to open the window. For a router or server, build the CLI with `cargo build --locked --release --no-default-features`.
 
-On Linux and macOS, run `./target/release/WixStone --gui` in a desktop session. For a router or server, build the CLI with `cargo build --locked --release --no-default-features`.
+- **Connect** uses the configured interface or prefers an active physical Ethernet adapter. Confirm the adapter, enter your credentials and press Enter or Connect. Verification is automatic. Editing the account clears the loaded password.
+- **Network** separates IPv4 and IPv6 addresses and offers DNS lookups without authentication or a capture driver.
+- **Settings** includes multicast, service, client data, IPv4 renewal and DNS overrides. The GUI runs in the foreground (`-b0`) and leaves the configuration file unchanged.
+- **Log** shows up to 80 recent session events, including the loaded profile and CERNET detection. Disconnecting or closing the window requests logoff.
 
 ## First connection
 
@@ -45,16 +50,19 @@ On Windows, run `target\release\WixStone.exe --list-interfaces`, then `target\re
 | Standard multicast | `-a0` | Default. Sends to `01:80:c2:00:00:03` and detects CERNET from the Identity prompt |
 | Ruijie multicast | `-a1` | Sends discovery frames to `01:d0:f8:00:00:03` |
 | CERNET | `-a2` | Uses CERNET Identity, MD5 and keepalive formats. Requires `-Aauto -S0` and ignores Ruijie profiles |
-| Automatic verification | `-Aauto` | Default. Enables V2 when code is available. Standard multicast can detect CERNET |
+| Automatic verification | `-Aauto` | Default. Selects V2 with usable code and a `0x17` response field, otherwise prefers dynamic V3/V4 when both templates have `0x4d` |
+| Static compatibility | `-Alegacy` | Preserves static verification fields. Uses the short xrgsu template without a version, service or external profile |
 | Ruijie V2 | `-Av2` | Requires a usable PE or MPF code section and fails early if it is missing |
 | Ruijie V3 / V4 | `-Av3` or `-Av4` | Shared digest in attribute `0x4d`. Start and Identity use a zero seed. The MD5 response uses the server's 16-byte challenge |
 | Wired 1X service | `-S1` | Sets Ruijie service attribute `0x39` for accounts that require 有线1x上网 |
 | Client version | `-v4.10` | Overrides the major and minor version bytes |
 | Packet profile | `-f /etc/WixStone/data.mpf` | Loads separate Start and MD5 templates and checks file bounds and attribute lengths |
 
-`-A` sets `Verification`. The independent `-v` option changes the advertised version only. Selecting an explicit Ruijie algorithm disables automatic CERNET detection. V3/V4 uses the extended template by default. Both templates in a custom MPF must provide a 128-byte `0x4d` field. Check the selection with `WixStone --check -a1 -Av4`. Local deployments may require specific service names or additional vendor extensions.
+Run `WixStone --check` to see the selected profile offline. The built-in extended template defaults to V3/V4. Auto keeps an older MPF static if there is no code and both templates omit `0x4d`. V3/V4 needs one 128-byte `0x4d` field in each template. Missing or malformed fields fail validation before transmission.
 
-Automatic mode uses the built-in xrgsu template when no version, service or verification data is supplied. In auto and V2 modes on Unix, WixStone also looks for `/etc/WixStone/8021x.exe`. The `-f` option accepts a client executable or its directory. With an MPF file, V2 verification uses the code section of an adjacent `8021x.exe` if present, then falls back to embedded MPF code. The client reads PE data without executing the image. Each MPF or PE file is limited to 32 MiB.
+A standard EAP-MD5 challenge cannot identify a Ruijie version or service name. `-A` sets `Verification` and `-v` sets the advertised version. In standard multicast mode, automatic verification recognizes the CERNET `User name` prompt only on the initial Identity request. The choice is stable throughout the exchange. Retransmissions reuse the response and never cycle through algorithms. An explicit Ruijie verification mode disables automatic CERNET detection.
+
+In auto and V2 modes on Unix, WixStone also looks for `/etc/WixStone/8021x.exe`. The `-f` option accepts a client executable or its directory. With an MPF file, V2 verification uses the code section of an adjacent `8021x.exe` if present, then falls back to embedded MPF code. The client reads PE data without executing the image. Each MPF or PE file is limited to 32 MiB.
 
 `-S1` selects the extended built-in template. A custom MPF must include a service field in both templates. `-q SuConfig.dat` decodes the local file to UTF-8 on standard output. The decoded text may contain account information.
 
@@ -67,7 +75,7 @@ When upgrading, back up the old configuration, rename the client section to `[Wi
 ```sh
 sudo ./target/release/WixStone -n enp3s0 -a1 -S1 -w
 sudo ./target/release/WixStone --check -C /etc/WixStone.conf
-sudo ./target/release/WixStone
+sudo ./target/release/WixStone --cli
 ```
 
 `-w` explicitly saves the effective password, including credentials read from the terminal, `--password-stdin` or `--password-file FILE`. A space immediately after `Password=` marks the legacy reversible XOR/Base64 format. Protect the file as a plaintext credential. On Unix the client writes a temporary file in the same directory, sets mode `0600` and atomically replaces the destination. The configuration must belong to root or the effective user and must not be writable by the group or other users.

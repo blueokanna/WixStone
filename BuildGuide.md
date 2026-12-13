@@ -16,7 +16,7 @@ cargo build --release --locked
 
 The native release binary is `target/release/WixStone` or `target\release\WixStone.exe`. The lockfile pins dependencies. For offline builds, run `cargo fetch --locked` while online and add `--offline` to the build command on the same host.
 
-The default `gui` feature includes the native desktop client. Launch it with `WixStone --gui` in a graphical session with an OpenGL driver. Linux supports X11 and Wayland. Chinese UI text uses Microsoft YaHei, PingFang or Noto Sans CJK when the corresponding system font is available. The fallback language is English. Live sessions require the same capture and session-lock permissions in either interface. Windows requires [Npcap](https://npcap.com/) for packet I/O.
+The default `gui` feature builds one executable with both interfaces. Launching without arguments opens a window on Windows and in Linux X11 or Wayland sessions. Linux uses the terminal when both display variables are empty. Use `WixStone --cli` for a terminal session and `WixStone --gui -C client.conf` to load a specific GUI configuration. Diagnostic commands such as `--check` keep their standard streams. The GUI needs an OpenGL driver. Chinese text uses Microsoft YaHei, PingFang or Noto Sans CJK when available. The fallback language is English. Live sessions require the same capture and session-lock permissions in either interface. Windows requires [Npcap](https://npcap.com/#download) for packet I/O.
 
 For system services and headless machines, omit desktop dependencies.
 
@@ -27,6 +27,31 @@ cargo build --locked --release --no-default-features
 ```
 
 Both builds use the same executable name. Use separate `--target-dir` paths to retain both. CI tests Rust 1.95.0 on Linux and stable Rust on Linux, macOS and Windows. To check the minimum supported version locally, run `rustup toolchain install 1.95.0 --profile minimal` and `cargo +1.95.0 test --locked --all-targets`.
+
+## Windows driver deployment
+
+Only the Windows GUI provides the **Enable Npcap** action. It checks the local driver service and system libraries before requesting installation. Administrator approval applies to the installer or the service start operation. WixStone stays at its original privilege level and never passes login credentials to setup. The CLI requires an existing Npcap installation for live sessions.
+
+The standard build contains no Npcap binaries. After the user requests setup it looks for `npcap-1.90.exe` beside `WixStone.exe`, then uses HTTPS on `npcap.com` if the file is absent. A local package must match the same pinned SHA-256 digest as the download. Authenticode verification uses cached trust information for offline packages. A machine missing a required trust anchor may need connectivity before setup. Review the [Npcap license](https://github.com/nmap/npcap/blob/master/LICENSE) before use.
+
+To verify the download, signature and temporary file handling without launching setup, run this test on Windows with internet access.
+
+```powershell
+cargo test --locked --bin WixStone -- --ignored --exact platform::npcap::installer::tests::verify_public_download_and_offline_copy
+```
+
+### Licensed offline builds
+
+Bundling a driver requires appropriate [Npcap OEM redistribution rights](https://npcap.com/oem/redist.html). Keep the licensed installer outside the source tree and provide its absolute path and independently verified SHA-256 digest as build inputs. Use the following command in a PowerShell session with those variables set. The explicit compiler flag limits embedding to the selected binary, including when CI builds all Cargo features.
+
+```powershell
+if (!(Test-Path -LiteralPath $env:WIXSTONE_NPCAP_OEM_INSTALLER -PathType Leaf)) { throw 'Set WIXSTONE_NPCAP_OEM_INSTALLER' }
+if ($env:WIXSTONE_NPCAP_OEM_SHA256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Set WIXSTONE_NPCAP_OEM_SHA256' }
+if ((Get-FileHash -LiteralPath $env:WIXSTONE_NPCAP_OEM_INSTALLER -Algorithm SHA256).Hash -ne $env:WIXSTONE_NPCAP_OEM_SHA256) { throw 'Installer digest mismatch' }
+cargo rustc --locked --release --bin WixStone -- --cfg wixstone_npcap_oem
+```
+
+The licensed build verifies the embedded package before requesting elevation. Only this build passes the OEM silent installation option after the user clicks **Enable Npcap**. Windows may still require administrator approval or a restart. Keep licensed binaries and build caches out of public artifacts.
 
 ## Linux installation
 
@@ -44,7 +69,7 @@ Start a foreground session with the selected interface. To persist interactive c
 
 ### systemd
 
-The supplied [unit](packaging/WixStone.service) runs the client in the foreground with `CAP_NET_RAW`. It explicitly selects `-d0` for system-managed addressing. Configure `Username`, `Nic` and credentials before enabling it. The unit has no terminal, masks home directories and restarts only after abnormal termination. A deliberate exit at `MaxFail` ends the service.
+The supplied [unit](packaging/WixStone.service) runs `WixStone --cli` in the foreground with `CAP_NET_RAW`. It explicitly selects `-d0` for system-managed addressing. Configure `Username`, `Nic` and credentials before enabling it. The unit has no terminal, masks home directories and restarts only after abnormal termination. A deliberate exit at `MaxFail` ends the service.
 
 ```sh
 sudo install -m644 packaging/WixStone.service /etc/systemd/system/WixStone.service
@@ -58,7 +83,7 @@ For a separate credential file, leave `Password` empty and use `sudo systemctl e
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/WixStone -C /etc/WixStone.conf -b0 -d0 --password-file /etc/WixStone.password
+ExecStart=/usr/local/bin/WixStone --cli -C /etc/WixStone.conf -b0 -d0 --password-file /etc/WixStone.password
 ```
 
 ### OpenWrt and other musl targets

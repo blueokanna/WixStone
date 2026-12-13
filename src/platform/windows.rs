@@ -38,7 +38,7 @@ pub(crate) fn npcap_path() -> Result<PathBuf> {
 #[cfg(feature = "gui")]
 pub(crate) fn attach_console() {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    // SAFETY: attach only to the parent. Redirected handles supplied at startup are preserved.
+    // SAFETY: attach only to the parent. STARTF_USESTDHANDLES preserves redirection.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
@@ -47,17 +47,31 @@ pub(crate) fn startup_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let text: Vec<_> = message.encode_utf16().chain([0]).collect();
     // SAFETY: both strings remain NUL-terminated and valid until the dialog returns.
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), w!("WixStone"), MB_OK | MB_ICONERROR) };
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            w!("WixStone"),
+            MB_OK | MB_ICONERROR,
+        )
+    };
 }
 
 #[cfg(feature = "gui")]
 pub(super) fn is_wired(index: u32) -> bool {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, MIB_IF_ROW2};
-    let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, MIB_IF_ROW2,
+    };
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
     // SAFETY: the index selects the interface and the entire row is writable for the call.
     let result = unsafe { GetIfEntry2(&mut row) };
     const HARDWARE_INTERFACE: u8 = 1;
-    result == 0 && row.Type == IF_TYPE_ETHERNET_CSMACD && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
+    result == 0
+        && row.Type == IF_TYPE_ETHERNET_CSMACD
+        && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE != 0
 }
 
 pub(super) fn device(index: u32) -> Result<String> {
@@ -120,7 +134,8 @@ impl Instance {
 
     pub fn stopping(&self) -> bool {
         // SAFETY: self owns the event handle through this zero-timeout wait.
-        interrupted() || unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        interrupted()
+            || unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
 }
 

@@ -20,12 +20,26 @@ include = [
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "windows-sys/Win32_UI_WindowsAndMessaging"]
+gui = [
+    "dep:eframe",
+    "dep:sha2",
+    "windows-sys/Win32_Networking_WinHttp",
+    "windows-sys/Win32_Security_Cryptography",
+    "windows-sys/Win32_Security_WinTrust",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_Registry",
+    "windows-sys/Win32_System_Services",
+    "windows-sys/Win32_UI_Shell",
+    "windows-sys/Win32_UI_WindowsAndMessaging",
+]
 
 [dependencies]
 anyhow = "1.0.105"
 eframe = { version = "0.38.0", optional = true, default-features = false, features = [
+    "clipboard",
     "default_fonts",
+    "links",
     "glow",
     "x11",
     "wayland",
@@ -41,7 +55,9 @@ clap = { version = "4.6.10", default-features = false, features = [
 encoding_rs = "0.8.44"
 getifaddrs = "0.6.2"
 hex = "0.4.3"
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = [
+    "tokio",
+] }
 tokio = { version = "1", features = ["net", "rt", "time"] }
 md-5 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 rpassword = "7.5.5"
@@ -57,6 +73,7 @@ signal-hook-registry = "1.4.9"
 libloading = "0.9.1"
 
 [target.'cfg(windows)'.dependencies]
+sha2 = { version = "0.11.3", optional = true }
 windows-sys = { version = "0.101.0", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -74,6 +91,7 @@ overflow-checks = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wixstone_npcap_oem)'] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

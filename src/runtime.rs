@@ -14,20 +14,28 @@ use crate::protocol::{Encoder, Mac, Mode, Network};
 use crate::session::{Effect, Session};
 
 #[cfg(feature = "gui")]
-fn use_desktop(args: &clap::ArgMatches, desktop_available: bool) -> bool {
-    args.get_flag("gui") || (desktop_available && !args.ids().any(|id| {
-        args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
-    }))
+fn use_desktop(args: &clap::ArgMatches, graphical: bool) -> bool {
+    args.get_flag("gui")
+        || (graphical
+            && !args.ids().any(|id| {
+                args.value_source(id.as_str()) == Some(clap::parser::ValueSource::CommandLine)
+            }))
 }
 
 pub fn run() -> Result<()> {
     let mut args = config::command().get_matches();
     #[cfg(feature = "gui")]
     let desktop = {
-        let display = cfg!(windows) || (cfg!(target_os = "linux") && ["WAYLAND_DISPLAY", "DISPLAY"]
-            .iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())));
-        let open = use_desktop(&args, display);
-        ensure!(!open || !cfg!(target_os = "linux") || display, "--gui requires a Wayland or X11 session. Use --cli without a display");
+        let graphical = cfg!(windows)
+            || (cfg!(target_os = "linux")
+                && ["WAYLAND_DISPLAY", "DISPLAY"]
+                    .iter()
+                    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())));
+        let open = use_desktop(&args, graphical);
+        ensure!(
+            !open || !cfg!(target_os = "linux") || graphical,
+            "--gui requires a Wayland or X11 session. Use --cli without a display"
+        );
         open
     };
     if let Some(path) = args.get_one::<PathBuf>("decode") {
@@ -339,11 +347,13 @@ mod tests {
             (vec![], false, false),
             (vec!["--cli"], true, false),
             (vec!["--gui", "-C", "client.conf"], true, true),
+            (vec!["-C", "client.conf"], true, false),
             (vec!["-neth0"], true, false),
             (vec!["--password-stdin"], true, false),
             (vec!["--resolve", "localhost"], true, false),
         ] {
-            let args = config::command().try_get_matches_from(std::iter::once("WixStone").chain(flags))?;
+            let args =
+                config::command().try_get_matches_from(std::iter::once("WixStone").chain(flags))?;
             assert_eq!(use_desktop(&args, graphical), expected);
         }
         Ok(())

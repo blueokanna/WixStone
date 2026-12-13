@@ -218,14 +218,33 @@ fn desktop_rejects_headless_operations_and_credential_persistence() {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "gui"))]
+#[test]
+fn explicit_gui_requires_a_display_before_loading_credentials() {
+    let result = program()
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["--gui", "--password-file", "absent"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--cli"));
+}
+
 #[test]
 fn shipped_configuration_is_accepted_offline() {
-    success(
-        program()
-            .args(["--check", "-C", "src/WixStone.conf"])
-            .output()
-            .unwrap(),
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let run = |mode: &str| {
+        success(
+            program()
+                .args(["--cli", "--check", "-C", "src/WixStone.conf", mode, "-f"])
+                .arg(dir.path())
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(run("-Aauto").contains("V3/V4 enabled"));
+    assert!(run("-Alegacy").contains("static template"));
 }
 
 #[test]

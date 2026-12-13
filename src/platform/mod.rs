@@ -10,6 +10,8 @@ use crate::protocol::{Ipv6Addresses, Mac};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::Link;
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) mod npcap;
 #[cfg(not(target_os = "linux"))]
 mod pcap;
 #[cfg(not(target_os = "linux"))]
@@ -21,11 +23,11 @@ pub use unix::{Instance, effective_uid, stop};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{npcap_path, system_dir};
+pub use windows::{Instance, stop};
 #[cfg(all(windows, feature = "gui"))]
 pub(crate) use windows::{attach_console, startup_error};
 #[cfg(windows)]
-pub use windows::{Instance, stop};
+pub(crate) use windows::{npcap_path, system_dir};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -105,14 +107,20 @@ impl Interface {
     #[cfg(feature = "gui")]
     pub fn is_wired(&self) -> bool {
         #[cfg(windows)]
-        { windows::is_wired(self.index) }
+        {
+            windows::is_wired(self.index)
+        }
         #[cfg(target_os = "linux")]
         {
             let device = std::path::Path::new("/sys/class/net").join(&self.name);
-            device.join("device").exists() && !device.join("wireless").exists() && !device.join("phy80211").exists()
+            device.join("device").exists()
+                && !device.join("wireless").exists()
+                && !device.join("phy80211").exists()
         }
         #[cfg(all(unix, not(target_os = "linux")))]
-        { false }
+        {
+            false
+        }
     }
 
     pub fn refresh(&mut self) -> Result<()> {

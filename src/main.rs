@@ -14,14 +14,16 @@ mod tests;
 
 fn main() -> std::process::ExitCode {
     #[cfg(all(windows, feature = "gui"))]
-    if std::env::args_os().len() > 1 {
+    let bare = std::env::args_os().len() == 1;
+    #[cfg(all(windows, feature = "gui"))]
+    if !bare {
         platform::attach_console();
     }
     match runtime::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             #[cfg(all(windows, feature = "gui"))]
-            if std::env::args_os().len() == 1 {
+            if bare {
                 platform::startup_error(&format!("{error:#}"));
             }
             eprintln!("{}: {error:#}", env!("CARGO_PKG_NAME"));

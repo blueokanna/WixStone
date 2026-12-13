@@ -121,18 +121,25 @@ impl Profile {
         let mut start = Template::parse(start, version, wired).context("invalid Start template")?;
         let challenge =
             Template::parse(challenge, version, wired).context("invalid MD5 template")?;
-        // Keep the requested policy for CERNET discovery, independently of the Ruijie digest.
+        // The first Identity prompt can still select CERNET after the Ruijie profile is ready.
         let digest = match (verification, code, challenge.check) {
             (Verification::Legacy, ..) => DigestMode::Static,
-            (Verification::Auto, None, _) if start.v34.is_none() && challenge.v34.is_none() => DigestMode::Static,
-            (Verification::Auto | Verification::V2, Some(code), Some(offset)) => {
-                DigestMode::V2 { offset, code: code.to_vec() }
+            (Verification::Auto | Verification::V2, Some(code), Some(offset)) => DigestMode::V2 {
+                offset,
+                code: code.to_vec(),
+            },
+            (Verification::V2, None, _) => {
+                anyhow::bail!("V2 requires an 8021x.exe or MPF code section")
             }
-            (Verification::V2, None, _) => anyhow::bail!("V2 requires an 8021x.exe or MPF code section"),
             (Verification::V2, _, None) => anyhow::bail!("missing V2 verification attribute"),
+            (Verification::Auto, None, _) if start.v34.is_none() && challenge.v34.is_none() => {
+                DigestMode::Static
+            }
             (Verification::Auto | Verification::V3V4, ..) => {
                 let at = start.v34.context("missing Start V3/V4 attribute (0x4d)")?;
-                let offset = challenge.v34.context("missing MD5 V3/V4 attribute (0x4d)")?;
+                let offset = challenge
+                    .v34
+                    .context("missing MD5 V3/V4 attribute (0x4d)")?;
                 start.data[at..at + 128].copy_from_slice(rj::digest(&[0; 16]).as_bytes());
                 DigestMode::V3V4 { offset }
             }
@@ -506,7 +513,37 @@ mod tests {
     }
 
     #[test]
-    fn explicit_verification_rejects_missing_or_malformed_attributes() {
+    fn auto_respects_captured_fields_and_preserves_older_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.mpf");
+        let load = |mode| Profile::load(Some(&file), None, false, mode);
+        let mut data = mpf(&[1; 16]);
+        let index = data
+            .windows(4)
+            .rposition(|v| v == [0x13, 0x11, 0x17, 34])
+            .unwrap();
+        data[index + 2] = 0x70;
+        std::fs::write(&file, data).unwrap();
+        assert!(load(Verification::V2).is_err());
+        assert!(matches!(
+            load(Verification::Auto).unwrap().digest,
+            DigestMode::V3V4 { .. }
+        ));
+
+        let mut data = mpf(&[]);
+        data.truncate(16);
+        data.extend(builtin(false));
+        data.extend(builtin(false));
+        std::fs::write(&file, data).unwrap();
+        assert!(matches!(
+            load(Verification::Auto).unwrap().digest,
+            DigestMode::Static
+        ));
+        assert!(load(Verification::V3V4).is_err());
+    }
+
+    #[test]
+    fn verification_rejects_missing_or_malformed_attributes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("invalid.mpf");
         let mut data = mpf(&[]);

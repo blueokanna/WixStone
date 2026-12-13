@@ -94,7 +94,8 @@ fn reference_start_templates_and_md5_responses() {
         (None, "dcef277217ecb8a4ebfb2275087bbe0b"),
         (Some([4, 10]), "71a826586d687baadd255bfad2b7d2c7"),
     ] {
-        let profile = Profile::load(None, version, false, crate::profile::Verification::Legacy).unwrap();
+        let profile =
+            Profile::load(None, version, false, crate::profile::Verification::Legacy).unwrap();
         let wire = encoder(&profile, Mode::Standard);
         let start = wire.start();
         assert_eq!(
@@ -297,6 +298,7 @@ fn cernet_detection_challenge_notification_and_keepalive() {
     let identity = sent(s.receive(&incoming(1, 6, b"\x01User name"), ZERO));
     assert_eq!(&identity[..6], &PAE);
     assert_eq!(&identity[40..], b"03.02.05alice");
+    assert_eq!(sent(s.receive(&incoming(1, 6, &[1]), ZERO)), identity);
     let note = s.receive(&incoming(1, 8, b"\x02\xd6\xd0\xce\xc4\x1b\n"), ZERO);
     assert!(matches!(&note[1], Effect::Message(s) if s == "中文"));
     assert_eq!(sent(note)[22], 2);

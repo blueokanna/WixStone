@@ -48,7 +48,7 @@ pub struct Link {
 }
 
 #[cfg(windows)]
-fn library() -> Result<Library> {
+pub(super) fn library() -> Result<Library> {
     use libloading::os::windows::{
         self, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
